@@ -42,7 +42,7 @@ from analyze_voice_waveform import (
 )
 
 
-ASR_PIPELINE_VERSION = "asr-4.1"
+ASR_PIPELINE_VERSION = getattr(ap, "ASR_PIPELINE_VERSION", "asr-4.2")
 HALLUCINATION_SUBSTRINGS = (
     "索兰娅", "明镜", "点点栏目", "打赏支持", "不吝点赞", "请不吝", "点赞订阅", "订阅转发", "欢迎订阅",
     "谢谢观看", "感谢观看", "感谢收看", "字幕由", "字幕制作", "中文字幕", "优优独播", "Amara",

@@ -23,7 +23,7 @@ if _HERE not in sys.path:
 from cicd_gate import require_gate, write_gate_token
 
 
-def run_stage_3_verification(ws: str):
+def run_stage_3_verification(ws: str, skip_utt_wav_read: bool = False):
     ws = os.path.abspath(ws)
     require_gate(ws, 2)
 
@@ -43,7 +43,7 @@ def run_stage_3_verification(ws: str):
     master_wav = os.path.join(ws, "media", "master_audio_48k.wav")
     srt_path = os.path.join(ws, "data", "subtitles_full.srt")
 
-    # Check 1: Audio mix & loudness/SNR gate report
+    # Check 1: Audio mix & loudness/SNR/anti-distortion gate report
     mix_ok = False
     mix_detail = "Missing data/03_mix_report.json"
     if os.path.exists(mix_rep_path):
@@ -51,9 +51,15 @@ def run_stage_3_verification(ws: str):
             mix_rep = json.load(f)
         cmap = {ck["id"]: ck for ck in mix_rep.get("checks", [])}
         req_ids = ("loudness", "dub_intelligible", "original_present")
+        if "audio_clean_no_clip" in cmap or str(mix_rep.get("version", "")) >= "aicn-audio-3.2":
+            req_ids = req_ids + ("audio_clean_no_clip",)
         req_ok = all(cmap.get(k, {}).get("passed", False) for k in req_ids)
         mix_ok = bool(mix_rep.get("passed")) and req_ok
-        mix_detail = f"passed={mix_rep.get('passed')}, loudness={cmap.get('loudness', {}).get('detail')}, snr={cmap.get('dub_intelligible', {}).get('detail')}"
+        mix_detail = (
+            f"passed={mix_rep.get('passed')}, loudness={cmap.get('loudness', {}).get('detail')}, "
+            f"clean={cmap.get('audio_clean_no_clip', {}).get('detail', 'legacy')}, "
+            f"snr={cmap.get('dub_intelligible', {}).get('detail')}"
+        )
 
     # Check 2: Indivisible utterance WAVs & pacing/overflow
     utts = []
@@ -68,7 +74,7 @@ def run_stage_3_verification(ws: str):
         up = os.path.join(ws, rel)
         if not os.path.exists(up):
             utt_bad.append(f"{rel}:missing")
-        else:
+        elif not skip_utt_wav_read:
             info_u = sf.info(up)
             arr_u = sf.read(up, dtype="float32")[0]
             pk_u = float(np.max(np.abs(arr_u))) if len(arr_u) else 0.0

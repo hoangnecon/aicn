@@ -1,4 +1,4 @@
-# AICN Drama Localization Plugin (`aicn` · `v3.1.1`)
+# AICN Drama Localization Plugin (`aicn` · `v3.2.0`)
 
 Standard multi-provider plugin (**Google Antigravity**, **Anthropic Claude Code**, **Google Gemini CLI**, **Cursor**, and **OpenAI Codex**) for full-series Vietnamese dubbing + Vietsub localization of Chinese (`红果`/`抖音`/`B站`) and English (`DramaDunyam`) short dramas.
 

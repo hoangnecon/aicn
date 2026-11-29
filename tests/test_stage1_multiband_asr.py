@@ -185,8 +185,11 @@ class TestStage1MultiBandASR(unittest.TestCase):
             self.assertEqual(rep2["longest_uncovered_vocal_gap_s"], 0.0)
 
     def test_v3_versions_and_dead_v1_code_purged(self):
-        self.assertEqual(ras.ASR_PIPELINE_VERSION, "asr-4.1")
-        self.assertEqual(avw.WAVEFORM_CACHE_VERSION, "wf-4.1")
+        import aicn_platform as ap
+        self.assertEqual(ras.ASR_PIPELINE_VERSION, ap.ASR_PIPELINE_VERSION)
+        self.assertEqual(avw.WAVEFORM_CACHE_VERSION, ap.WAVEFORM_CACHE_VERSION)
+        self.assertEqual(ap.ASR_PIPELINE_VERSION, "asr-4.2")
+        self.assertEqual(ap.WAVEFORM_CACHE_VERSION, "wf-4.2")
         self.assertEqual(ras._initial_prompt_for("zh"), "以下是普通话的句子，使用简体中文。")
         self.assertIsNone(ras._initial_prompt_for("en"))
         self.assertFalse(hasattr(ras, "scan_hardsub_and_scenes"), "Dead v1.x scan_hardsub_and_scenes must be purged")

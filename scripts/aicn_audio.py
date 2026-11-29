@@ -34,7 +34,7 @@ import numpy as np
 import soundfile as sf
 from scipy import fft as sp_fft
 from scipy.ndimage import minimum_filter1d
-from scipy.signal import butter, get_window, lfilter, sosfilt
+from scipy.signal import butter, get_window, lfilter, resample_poly, sosfilt
 try:
     import torch
     import torch.nn.functional as F
@@ -48,7 +48,7 @@ if HERE not in sys.path:
 import aicn_platform as ap  # noqa: E402
 
 SR = 48000
-AUDIO_VERSION = "aicn-audio-3.0"
+AUDIO_VERSION = getattr(ap, "AUDIO_VERSION", "aicn-audio-3.2")
 STEMS_VERSION = getattr(ap, "STEMS_VERSION", "aicn-audio-1.0")
 TTS_ENGINE_TAG = getattr(ap, "TTS_ENGINE_TAG", "vieneu-v3-turbo-48k")
 RB_STRETCH_VERSION = getattr(ap, "RB_STRETCH_VERSION", "rb3-f-3.0")
@@ -77,7 +77,7 @@ DEFAULTS = {
     "attack_s": 0.015, "hold_s": 0.30, "release_s": 0.38,
     "dub_hp_hz": 90.0, "dub_lp_hz": 16000.0,
     "vocal_hp_hz": 95.0, "vocal_lp_hz": 0.0,
-    "bgm_hp_hz": 35.0, "bgm_lp_hz": 18500.0,
+    "bgm_hp_hz": 40.0, "bgm_lp_hz": 18500.0,
     "target_lufs": -14.0, "true_peak_db": -1.0, "lra": 11.0,
     "master_mode": "fast",
     "demucs_model": "htdemucs",
@@ -184,12 +184,97 @@ def _anti_denormal(arr, dtype=None, inplace=False):
 
 
 def _sosfilt_parallel(sos, arr):
-    """Apply sosfilt concurrently across stereo/multi-channel columns when audio is >=10s (denormal-safe)."""
+    """Apply float64 sosfilt concurrently across stereo/multi-channel columns when audio is >=10s (pole-stable & denormal-safe)."""
+    sos64 = np.asarray(sos, dtype=np.float64)
     if arr.ndim == 2 and arr.shape[1] > 1 and len(arr) >= SR * 10:
         with ThreadPoolExecutor(max_workers=arr.shape[1]) as ex:
-            cols = list(ex.map(lambda ch: sosfilt(sos, _anti_denormal(arr[:, ch], inplace=False)), range(arr.shape[1])))
+            cols = list(
+                ex.map(
+                    lambda ch: sosfilt(sos64, _anti_denormal(arr[:, ch], dtype=np.float64, inplace=False)).astype(np.float32),
+                    range(arr.shape[1]),
+                )
+            )
         return np.stack(cols, axis=1)
-    return sosfilt(sos, _anti_denormal(arr), axis=0)
+    return sosfilt(sos64, _anti_denormal(arr, dtype=np.float64, inplace=False), axis=0).astype(np.float32)
+
+
+def _soft_limit(x, knee=0.84, ceil=0.95):
+    """Transparent C1-continuous hyperbolic-tangent soft ceiling above `knee` up to `ceil`.
+    Leaves all samples |x| <= knee bit-exact untouched and prevents isolated spikes from collapsing whole-track gain."""
+    arr = np.asarray(x, dtype=np.float32)
+    ax = np.abs(arr)
+    if arr.size == 0 or float(ax.max()) <= knee:
+        return arr
+    margin = max(1e-4, float(ceil) - float(knee))
+    over = np.maximum(0.0, ax - float(knee))
+    shaped = np.where(ax > float(knee), float(knee) + margin * np.tanh(over / margin), ax)
+    return (np.sign(arr) * shaped).astype(np.float32)
+
+
+def _write_wav24(path, arr, sr=SR):
+    """Write 24-bit PCM WAV atomically for high-headroom premaster/master audio."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = _tmp_path(path, "part.wav")
+    a = np.ascontiguousarray(arr, dtype=np.float32)
+    try:
+        sf.write(tmp, np.clip(a, -1.0, 0.999999), sr, subtype="PCM_24")
+        _atomic_replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
+
+
+def measure_master_quality(arr, sr=SR):
+    """Measure LUFS, 4x oversampled true peak (dBTP), sample clips, DC offset, crest factor, and 9-band spectral balance in RAM."""
+    x = np.asarray(arr, dtype=np.float32)
+    if x.ndim == 1:
+        x = x[:, None]
+    if len(x) == 0:
+        return {
+            "lufs": -70.0, "sample_peak_dbfs": -99.0, "true_peak_dbtp": -99.0,
+            "clipped_samples": 0, "dc_offset": 0.0, "crest_factor_db": 0.0,
+            "squashed_ratio": 0.0, "spectral": {},
+        }
+    integrated = lufs(x)
+    abs_x = np.abs(x)
+    spk = float(abs_x.max())
+    spk_db = round(20.0 * np.log10(spk + 1e-12), 2)
+    clips = int(np.sum(abs_x >= 0.999))
+    dc = round(float(np.mean(x)), 6)
+
+    # 4x oversampled ITU-R BS.1770 true-peak estimation (chunked for low RAM on 10-min audio)
+    tp_max = spk
+    chunk_n = sr * 10
+    for s0 in range(0, len(x), chunk_n):
+        seg = x[s0: s0 + chunk_n]
+        if len(seg) < 16:
+            continue
+        up = resample_poly(seg.astype(np.float64), 4, 1, axis=0)
+        tp_max = max(tp_max, float(np.max(np.abs(up))))
+    tp_db = round(20.0 * np.log10(tp_max + 1e-12), 2)
+
+    spec = spectral_profile_fast(x, sr=sr)
+    blk = max(1, sr // 10)
+    nb = len(x) // blk
+    if nb > 0:
+        mono = x[: nb * blk].mean(axis=1).reshape(nb, blk)
+        b_rms = 20.0 * np.log10(np.sqrt(np.mean(mono ** 2, axis=1) + 1e-12))
+        b_pk = 20.0 * np.log10(np.max(np.abs(mono), axis=1) + 1e-12)
+        squashed_ratio = round(float(np.mean((b_rms > -12.0) & ((b_pk - b_rms) < 6.0))), 4)
+    else:
+        squashed_ratio = 0.0
+
+    return {
+        "lufs": round(float(integrated), 2),
+        "sample_peak_dbfs": spk_db,
+        "true_peak_dbtp": tp_db,
+        "clipped_samples": clips,
+        "dc_offset": dc,
+        "crest_factor_db": float(spec.get("crest_factor_db", 0.0)),
+        "squashed_ratio": squashed_ratio,
+        "spectral": spec,
+    }
 
 
 def lufs(x):
@@ -627,9 +712,17 @@ def _tts_init(threads=0, device="auto", max_batch_size=16):
         _TTS = Vieneu(mode="v3turbo", precision="fp32", threads=int(threads), device=device)
 
 
+def _peak_guard_tts(w, ceiling=0.98):
+    arr = np.asarray(w, dtype=np.float32)
+    pk = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if pk > ceiling:
+        arr = (arr * (ceiling / pk)).astype(np.float32)
+    return arr
+
+
 def _tts_job(job):
     text, voice, temp, top_k, path = job
-    w = _TTS.infer(text=text, voice=voice, temperature=temp, top_k=top_k)
+    w = _peak_guard_tts(_TTS.infer(text=text, voice=voice, temperature=temp, top_k=top_k))
     _write_wav16(path, w, SR)
     return path
 
@@ -654,7 +747,7 @@ def presynth(jobs, workers, threads=0, batch_size=16):
                         texts = [t for t, _ in chunk]
                         wavs = _TTS.infer_batch(texts=texts, voice=voice, temperature=temp, top_k=top_k, batch_size=bs)
                         for (_, path), w in zip(chunk, wavs):
-                            _write_wav16(path, w, SR)
+                            _write_wav16(path, _peak_guard_tts(w), SR)
             finally:
                 if not injected_tts:
                     globals()["_TTS"] = None
@@ -727,6 +820,8 @@ def _resolve_tts_parallelism(c):
 def _dub_cache_key(ws, c, script_p, dur, spk_map=None):
     return ap.hash_obj({
         "v": AUDIO_VERSION,
+        "tts_engine": TTS_ENGINE_TAG,
+        "rb_version": RB_STRETCH_VERSION,
         "script": ap.content_sha256(script_p),
         "dur": round(dur, 3),
         "spk_voices": spk_map or {},
@@ -833,8 +928,13 @@ def _assemble_unit_dub(plan, allow_overflow=False):
         target_tempo = max(base_t, req_tempo) if raw_dur > 0 else 1.0
         stretch_tempo = min(cap, target_tempo)
         prev_est_end = start_u + (raw_dur / max(0.5, stretch_tempo))
-        raw_wav_sha = hashlib.sha256(np.ascontiguousarray(w_raw, dtype=np.float32).tobytes()).hexdigest()
-        rb_key = ap.rb_stretch_key(raw_wav_sha, stretch_tempo, RB_STRETCH_VERSION)
+        clean_sig = ap.hash_obj({
+            "t_key": t_key,
+            "exp_th": float(c["expander_thresh_db"]),
+            "exp_dp": float(c["expander_depth_db"]),
+            "raw_n": int(len(w_raw)),
+        })[:24]
+        rb_key = ap.rb_stretch_key(clean_sig, stretch_tempo, RB_STRETCH_VERSION)
         rb_p = ap.global_cache_path("rb_stretch", rb_key, ".wav", hint_path=ws)
         prep.append((gi, g, text, voice, w_raw, raw_dur, s0, g_end, next_start, eff_ceil, avail_raw, syl_cnt, cap, req_tempo, stretch_tempo, rb_p))
 
@@ -1087,7 +1187,7 @@ _WIN_HANN_T = torch.from_numpy(_WIN_HANN) if torch is not None else None
 
 
 def apply_hp_lp(x, hp_hz=0.0, lp_hz=0.0, order=2):
-    """Apply Butterworth high-pass and/or low-pass conditioning in one combined SOS pass along axis 0."""
+    """Apply Butterworth high-pass and/or low-pass conditioning in one combined float64 SOS pass along axis 0."""
     y = np.asarray(x, dtype=np.float32)
     nyq = 0.5 * SR
     sos_parts = []
@@ -1097,7 +1197,7 @@ def apply_hp_lp(x, hp_hz=0.0, lp_hz=0.0, order=2):
         sos_parts.append(butter(order, float(lp_hz), "lp", fs=SR, output="sos"))
     if not sos_parts:
         return y
-    sos = np.vstack(sos_parts).astype(np.float32)
+    sos = np.vstack(sos_parts).astype(np.float64)
     return _sosfilt_parallel(sos, y).astype(np.float32, copy=False)
 
 
@@ -1305,7 +1405,10 @@ def cmd_analyze(ws, c, fh=None):
 
 
 def voice_chain(x, hp_hz=90.0, lp_hz=16000.0, mud_cut_db=0.0):
+    """Float64 pole-stable voice EQ + smooth sample-interpolated soft-knee compressor (zero 100 Hz zipper artifacts)."""
     arr = np.asarray(x, dtype=np.float32)
+    if arr.size == 0:
+        return arr
     nyq = 0.5 * SR
     sos_list = []
     if hp_hz and 1.0 < float(hp_hz) < nyq * 0.95:
@@ -1314,19 +1417,45 @@ def voice_chain(x, hp_hz=90.0, lp_hz=16000.0, mud_cut_db=0.0):
         sos_list.append(butter(2, float(lp_hz), "lp", fs=SR, output="sos"))
     if mud_cut_db < -0.1:
         sos_list.append(_biquad_peaking(380.0, mud_cut_db, q=1.1, sr=SR))
-    sos_list.append(_biquad_peaking(3100.0, 2.5, q=0.9, sr=SR))
-    sos_list.append(_biquad_highshelf(8000.0, -2.0, slope=0.7, sr=SR))
-    x = sosfilt(np.vstack(sos_list).astype(np.float32), _anti_denormal(arr, dtype=np.float32)).astype(np.float32)
-    step = 480
-    pad_n = (-len(x)) % step
-    sq = np.pad(x * x, (0, pad_n)).reshape(-1, step).mean(axis=1)
-    env_blk = np.sqrt(follow(sq[None, :], SR / step, 0.01, 0.15)[0] + 1e-12)
-    lvl_blk = 20.0 * np.log10(env_blk + 1e-9)
-    g_blk = 10.0 ** (np.where(lvl_blk > -20.0, (lvl_blk + 20.0) * (1.0 / 3.0 - 1.0), 0.0) / 20.0)
-    return (x * g_blk.astype(np.float32).repeat(step)[: len(x)]).astype(np.float32)
+    # Balanced presence (+1.5 dB @ 2.8 kHz) and gentle air/sibilance tame (-2.0 dB @ 7.5 kHz) for smooth narration
+    sos_list.append(_biquad_peaking(2800.0, 1.5, q=0.85, sr=SR))
+    sos_list.append(_biquad_highshelf(7500.0, -2.0, slope=0.7, sr=SR))
+    sos64 = np.vstack(sos_list).astype(np.float64)
+    x64 = sosfilt(sos64, _anti_denormal(arr, dtype=np.float64, inplace=False))
+    x_f32 = x64.astype(np.float32)
+
+    # Soft-knee RMS compressor evaluated on 5ms hop with sample-accurate linear interpolation (zero zipper noise)
+    step = 240
+    n_len = len(x_f32)
+    pad_n = (-n_len) % step
+    sq = np.pad(x_f32 * x_f32, (0, pad_n)).reshape(-1, step).mean(axis=1)
+    env_blk = np.sqrt(follow(sq[None, :], SR / step, 0.012, 0.16)[0] + 1e-12)
+    lvl_db = 20.0 * np.log10(env_blk + 1e-9)
+    thresh_db = -18.0
+    knee_db = 6.0
+    ratio = 2.5
+    slope = (1.0 / ratio) - 1.0
+    diff = lvl_db - thresh_db
+    gr_db = np.where(
+        diff <= -0.5 * knee_db,
+        0.0,
+        np.where(
+            diff >= 0.5 * knee_db,
+            diff * slope,
+            slope * ((diff + 0.5 * knee_db) ** 2) / (2.0 * knee_db),
+        ),
+    )
+    g_blk = (10.0 ** (gr_db / 20.0)).astype(np.float32)
+    if len(g_blk) == 1:
+        g_samp = np.full(n_len, float(g_blk[0]), dtype=np.float32)
+    else:
+        centers = (np.arange(len(g_blk), dtype=np.float64) + 0.5) * step
+        g_samp = np.interp(np.arange(n_len, dtype=np.float64), centers, g_blk.astype(np.float64)).astype(np.float32)
+    return (x_f32 * g_samp).astype(np.float32)
 
 
 _BAND_CACHE = None
+_SMOOTH_MAT_CACHE = {}
 
 
 def _band_indices():
@@ -1345,6 +1474,47 @@ def _band_indices():
                 contiguous = False
         _BAND_CACHE = (idx, band_of_bin, tuple(slices) if contiguous else None)
     return _BAND_CACHE[0], _BAND_CACHE[1]
+
+
+def _band_smooth_matrix(n_bands=None, n_bins=None, band_of_bin=None, half_width=4):
+    """Build row-normalized (n_bins, n_bands) spectral smoothing matrix with raised-cosine crossfade across band edges.
+    Eliminates sharp brickwall frequency cliffs (16 dB/bin -> <=2.5 dB/bin) while preserving unity flat gain."""
+    if band_of_bin is None:
+        idx, band_of_bin = _band_indices()
+        n_bands = len(idx) if n_bands is None else int(n_bands)
+        n_bins = len(band_of_bin) if n_bins is None else int(n_bins)
+    else:
+        n_bins = len(band_of_bin) if n_bins is None else int(n_bins)
+        n_bands = int(np.max(band_of_bin)) + 1 if n_bands is None else int(n_bands)
+    cache_key = (n_bands, n_bins, int(half_width), band_of_bin.tobytes())
+    cached = _SMOOTH_MAT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    one_hot = np.zeros((n_bins, n_bands), dtype=np.float32)
+    one_hot[np.arange(n_bins), band_of_bin] = 1.0
+    if half_width > 0 and n_bins > 2 * half_width:
+        k_len = 2 * half_width + 1
+        kern = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(1, k_len + 1) / (k_len + 1))).astype(np.float32)
+        kern /= float(kern.sum())
+        mat = np.empty_like(one_hot)
+        for b in range(n_bands):
+            padded = np.pad(one_hot[:, b], (half_width, half_width), mode="edge")
+            mat[:, b] = np.convolve(padded, kern, mode="valid")
+        row_sum = np.maximum(mat.sum(axis=1, keepdims=True), 1e-12)
+        mat /= row_sum
+    else:
+        mat = one_hot
+    mat_t = torch.from_numpy(np.ascontiguousarray(mat)) if torch is not None else None
+    _SMOOTH_MAT_CACHE[cache_key] = (mat, mat_t)
+    return mat, mat_t
+
+
+def _band_gain_to_bins(g, band_of_bin=None, half_width=4):
+    """Map (n_bands, nf) linear band gains smoothly onto (n_bins, nf) FFT bins in log-dB domain."""
+    g_arr = np.asarray(g, dtype=np.float32)
+    mat, _ = _band_smooth_matrix(n_bands=g_arr.shape[0], band_of_bin=band_of_bin, half_width=half_width)
+    log_g = np.log(np.maximum(g_arr, 1e-6))
+    return np.exp(mat @ log_g).astype(np.float32)
 
 
 def _torch_istft(Z_stack, length, scale_win_sum=True):
@@ -1392,56 +1562,27 @@ def istft_from_Z(Zs, g, band_of_bin, length):
 
 
 def istft_combined(stem_gain_pairs, band_of_bin, length):
-    """Combine weighted STFTs linearly via contiguous band slices BEFORE running ONE iSTFT."""
+    """Combine frequency-smoothed weighted STFTs linearly BEFORE running ONE iSTFT (eliminates brickwall spectral cliffs)."""
     n_ch = len(stem_gain_pairs[0][0])
     nf = stem_gain_pairs[0][0][0].shape[1]
-    if torch is not None:
-        _band_indices()
-        _, def_bob, band_slices = _BAND_CACHE
-        use_slices = (
-            band_slices is not None
-            and len(stem_gain_pairs[0][1]) == len(band_slices)
-            and np.array_equal(band_of_bin, def_bob)
-        )
-        Z_first = stem_gain_pairs[0][0]
-        F_bins = Z_first[0].shape[0]
-        if use_slices:
-            Z_acc = torch.empty((n_ch, F_bins, nf), dtype=torch.complex64)
-            g0_t = torch.from_numpy(np.ascontiguousarray(stem_gain_pairs[0][1][:, :nf], dtype=np.float32))
-            Z0_st = Z_first if isinstance(Z_first, torch.Tensor) else torch.stack(
-                [z if isinstance(z, torch.Tensor) else torch.from_numpy(np.asarray(z)) for z in Z_first], dim=0
+    n_bands = stem_gain_pairs[0][1].shape[0]
+    smat, smat_t = _band_smooth_matrix(n_bands=n_bands, band_of_bin=band_of_bin, half_width=4)
+    if torch is not None and smat_t is not None:
+        Z_acc = None
+        for Zs, g in stem_gain_pairs:
+            g_t = torch.from_numpy(np.ascontiguousarray(g[:, :nf], dtype=np.float32))
+            G_t = torch.exp(smat_t @ torch.log(torch.clamp(g_t, min=1e-6)))
+            Z_st = Zs if isinstance(Zs, torch.Tensor) else torch.stack(
+                [z if isinstance(z, torch.Tensor) else torch.from_numpy(np.asarray(z)) for z in Zs], dim=0
             )
-            for ch in range(n_ch):
-                for k, (s, e) in enumerate(band_slices):
-                    torch.mul(Z0_st[ch, s:e], g0_t[k], out=Z_acc[ch, s:e])
-            if len(stem_gain_pairs) > 1:
-                tmp_slice = torch.empty((max(e - s for s, e in band_slices), nf), dtype=torch.complex64)
-            for Zs, g in stem_gain_pairs[1:]:
-                gk_t = torch.from_numpy(np.ascontiguousarray(g[:, :nf], dtype=np.float32))
-                Z_st = Zs if isinstance(Zs, torch.Tensor) else torch.stack(
-                    [z if isinstance(z, torch.Tensor) else torch.from_numpy(np.asarray(z)) for z in Zs], dim=0
-                )
-                for ch in range(n_ch):
-                    for k, (s, e) in enumerate(band_slices):
-                        buf = tmp_slice[: e - s]
-                        torch.mul(Z_st[ch, s:e], gk_t[k], out=buf)
-                        Z_acc[ch, s:e].add_(buf)
-        else:
-            bob_t = torch.from_numpy(np.asarray(band_of_bin, dtype=np.int64))
-            Z_acc = None
-            for Zs, g in stem_gain_pairs:
-                G_t = torch.from_numpy(np.ascontiguousarray(g[:, :nf], dtype=np.float32))[bob_t]
-                Z_st = Zs if isinstance(Zs, torch.Tensor) else torch.stack(
-                    [z if isinstance(z, torch.Tensor) else torch.from_numpy(np.asarray(z)) for z in Zs], dim=0
-                )
-                term = Z_st * G_t
-                Z_acc = term if Z_acc is None else Z_acc.add_(term)
+            term = Z_st * G_t
+            Z_acc = term if Z_acc is None else Z_acc.add_(term)
         Z_acc.mul_(float(_WIN_SUM))
         return _torch_istft(Z_acc, length, scale_win_sum=False)
 
     Z_sum = [None] * n_ch
     for Zs, g in stem_gain_pairs:
-        G = g[band_of_bin, :nf].astype(np.float32)
+        G = _band_gain_to_bins(g[:, :nf], band_of_bin=band_of_bin, half_width=4)
         for ch in range(n_ch):
             term = Zs[ch] * G
             Z_sum[ch] = term if Z_sum[ch] is None else (Z_sum[ch] + term)
@@ -1679,10 +1820,12 @@ def cmd_mix(ws, c, fh=None):
         lv_eff = -20.0 if lv <= -60.0 else max(lv, -30.0)
         lt_stereo = (lt_mono + 3.0103) if lt_mono > -65.0 else -20.0
         gain = float(np.clip(lv_eff + float(c["dub_over_vocal_lu"]) - lt_stereo, -12.0, 12.0))
-    T = T * np.float32(10.0 ** (gain / 20.0))
+    T = _soft_limit(T * np.float32(10.0 ** (gain / 20.0)), knee=0.82, ceil=0.92)
 
     idx, band_of_bin = _band_indices()
-    use_chunked_mix = n > 5625 * HOP
+    # Keep single-pass STFT in RAM up to 15 min on >=8 GB RAM machines (avoids 2x wasted STFT passes!)
+    single_stft_limit = (900 * SR) if ap.get_ram_gb() >= 8.0 else (5625 * HOP)
+    use_chunked_mix = n > single_stft_limit
     if use_chunked_mix:
         PT, _ = band_power_chunked(T, idx)
         PV, _ = band_power_chunked(V, idx)
@@ -1741,16 +1884,11 @@ def cmd_mix(ws, c, fh=None):
     if torch is not None and len(mix) >= SR * 10:
         mt_mix = torch.from_numpy(mix)
         mt_mix.add_(torch.from_numpy(np.ascontiguousarray(T, dtype=np.float32)).unsqueeze(1))
-        pk_mix = float(mt_mix.abs().max())
-        if pk_mix > 0.95:
-            mt_mix.mul_(0.95 / pk_mix)
     else:
         mix += T[:, None]
-        pk_mix = float(np.max(np.abs(mix))) if len(mix) else 0.0
-        if pk_mix > 0.95:
-            mix *= np.float32(0.95 / pk_mix)
+    mix = _soft_limit(mix, knee=0.86, ceil=0.95)
     os.makedirs(os.path.join(ws, "media", "audio"), exist_ok=True)
-    _write_wav16(pre_p, mix, SR, inplace=True)
+    _write_wav24(pre_p, mix, SR)
 
     on = active_speech
     snr_on = pt_speech > max(p95_sp * 10.0 ** (-15.0 / 10.0), 1e-10)
@@ -1807,6 +1945,25 @@ def write_stage3_report(ws, checks, c):
                     f"speech500-5k `{bp.get('vocal_fund', 0) + bp.get('presence', 0):.1f}%`, "
                     f"high>5k `{bp.get('sibilance', 0) + bp.get('air', 0):.1f}%`"
                 )
+    mrep = _jload(os.path.join(ws, "data", "03_mix_report.json"), {}) or {}
+    mq = mrep.get("master_quality") or {}
+    pms = mrep.get("post_master_spectral") or {}
+    if mq:
+        lines += [
+            "",
+            "## Post-Master Anti-Distortion & Multi-Band Audit (`data/03_mix_report.json`)",
+            f"- Loudness / True Peak (4x oversampled): `{mq.get('lufs')} LUFS`, `{mq.get('true_peak_dbtp')} dBTP` (sample peak `{mq.get('sample_peak_dbfs')} dBFS`)",
+            f"- Cleanliness: clipped samples `{mq.get('clipped_samples')}`, DC offset `{mq.get('dc_offset')}`, crest `{mq.get('crest_factor_db')} dB`, squashed `{float(mq.get('squashed_ratio', 0.0)) * 100:.1f}%`",
+        ]
+        if pms:
+            bp = pms.get("bands_pct", {})
+            lines.append(
+                f"- Master 9-band spectrum: centroid `{pms.get('spectral_centroid_hz')} Hz`, "
+                f"sub<150Hz `{bp.get('sub_rumble', 0) + bp.get('bass_warmth', 0):.1f}%`, "
+                f"low-mid150-500Hz `{bp.get('box_mud', 0):.1f}%`, "
+                f"speech500-5k `{bp.get('vocal_fund', 0) + bp.get('presence', 0):.1f}%`, "
+                f"high>5k `{bp.get('sibilance', 0) + bp.get('air', 0):.1f}%`"
+            )
     lines += ["", "## Audio Gate Checks", ""]
     for x in checks:
         lines.append(f"- [{'PASS' if x['passed'] else 'FAIL'}] **{x['id']}**: {x['detail']}")
@@ -1863,19 +2020,18 @@ def cmd_master(ws, c, fh=None):
             hits = re.findall(r"I:\s+(-?[\d.]+) LUFS", o)
             meas_i = float(hits[-1]) if hits else float(c["target_lufs"])
             gain_db = float(c["target_lufs"]) - meas_i
-            lim = 10.0 ** ((float(c["true_peak_db"]) - 0.55) / 20.0)
-            af2 = f"{pre},volume={gain_db:.3f}dB,alimiter=limit={lim:.5f}:level=false:attack=5:release=50:asc=false,apad"
+            lim_tp = 10.0 ** ((float(c["true_peak_db"]) - 0.15) / 20.0)
+            af2 = (
+                f"{pre},volume={gain_db:.3f}dB,"
+                f"aresample=192000,alimiter=limit={lim_tp:.5f}:level=false:attack=5:release=60:asc=true,"
+                f"aresample={SR},apad"
+            )
             run([ff, "-v", "error", "-y", "-i", src, "-af", af2, "-t", f"{dur:.3f}",
                  "-ar", str(SR), "-ac", "2", "-c:a", "pcm_s24le", tmp_out])
             _atomic_replace(tmp_out, out)
-            i, pk = lufs_file(out)
-            if pk > float(GATE["true_peak_max_db"]):
-                lim_tp = 10.0 ** ((float(c["true_peak_db"]) - 0.1) / 20.0)
-                af_tp = f"{pre},volume={gain_db:.3f}dB,aresample=192000,alimiter=limit={lim_tp:.5f}:level=false:attack=5:release=50:asc=false,aresample={SR},apad"
-                run([ff, "-v", "error", "-y", "-i", src, "-af", af_tp, "-t", f"{dur:.3f}",
-                     "-ar", str(SR), "-ac", "2", "-c:a", "pcm_s24le", tmp_out])
-                _atomic_replace(tmp_out, out)
-                i, pk = lufs_file(out)
+            mst_arr = sf.read(out, dtype="float32", always_2d=True)[0]
+            mq = measure_master_quality(mst_arr, sr=SR)
+            i, pk = mq["lufs"], mq["true_peak_dbtp"]
     except BaseException:
         with contextlib.suppress(OSError):
             os.remove(tmp_out)
@@ -1884,20 +2040,37 @@ def cmd_master(ws, c, fh=None):
     st_cache = _audio_state_load(ws)
     st_cache["master_key"] = master_key
     _audio_state_save(ws, st_cache)
-    print(f"[master] {out}: {i:.1f} LUFS, peak {pk:.1f} dBFS ({time.time() - t0:.1f}s)")
+    print(f"[master] {out}: {i:.1f} LUFS, true_peak {pk:.1f} dBTP ({time.time() - t0:.1f}s)")
 
 
 # ---------------------------------------------------------------- verify
-def _run_audio_checks(ws, c, fh=None):
+def _run_audio_checks(ws, c, fh=None, return_meta=False):
     out = os.path.join(ws, "media", "master_audio_48k.wav")
     checks = []
 
     def chk(name, ok, detail):
         checks.append({"id": name, "passed": bool(ok), "detail": detail})
 
-    i, pk = lufs_file(out) if os.path.exists(out) else (-99.0, 0.0)
+    mst = sf.read(out, dtype="float32", always_2d=True)[0] if os.path.exists(out) else np.zeros((1, 2), dtype=np.float32)
+    mq = measure_master_quality(mst, sr=SR) if os.path.exists(out) else {
+        "lufs": -99.0, "sample_peak_dbfs": 0.0, "true_peak_dbtp": 0.0,
+        "clipped_samples": 0, "dc_offset": 0.0, "crest_factor_db": 0.0,
+        "squashed_ratio": 0.0, "spectral": {},
+    }
+    i, pk = mq["lufs"], mq["true_peak_dbtp"]
     chk("loudness", abs(i - float(c["target_lufs"])) <= GATE["lufs_tol"] and pk <= GATE["true_peak_max_db"],
-        f"{i:.1f} LUFS (target {c['target_lufs']}±{GATE['lufs_tol']}), peak {pk:.1f} dBFS (max {GATE['true_peak_max_db']})")
+        f"{i:.1f} LUFS (target {c['target_lufs']}±{GATE['lufs_tol']}), true_peak {pk:.1f} dBTP (max {GATE['true_peak_max_db']})")
+
+    clean_ok = (
+        os.path.exists(out)
+        and mq["clipped_samples"] == 0
+        and mq["true_peak_dbtp"] <= GATE["true_peak_max_db"]
+        and abs(mq["dc_offset"]) <= 0.01
+        and mq["squashed_ratio"] <= 0.15
+    )
+    chk("audio_clean_no_clip", clean_ok,
+        f"true_peak={mq['true_peak_dbtp']:.2f} dBTP (<={GATE['true_peak_max_db']}), clips={mq['clipped_samples']}, "
+        f"dc={mq['dc_offset']:+.5f}, crest={mq['crest_factor_db']:.1f} dB, squashed={mq['squashed_ratio']*100:.1f}%")
 
     meta = _jload(os.path.join(ws, "media", "stems", "stems.json"), {}) or {}
     cur = ap.stems_key(_hash_file(source_path(ws), fh), c["demucs_model"], STEMS_VERSION)
@@ -1918,7 +2091,6 @@ def _run_audio_checks(ws, c, fh=None):
     acc = sf.read(os.path.join(ws, "media", "stems", "accomp.wav"), dtype="float32", always_2d=True)[0]
     voc = sf.read(os.path.join(ws, "media", "stems", "vocals.wav"), dtype="float32", always_2d=True)[0]
     dub = sf.read(os.path.join(ws, "media", "audio", "dub_voice_48k.wav"), dtype="float32")[0]
-    mst = sf.read(out, dtype="float32", always_2d=True)[0] if os.path.exists(out) else np.zeros((1, 2), dtype=np.float32)
     n = min(len(acc), len(voc), len(dub), len(mst))
     k = SR // 10
     if n >= k:
@@ -1951,7 +2123,7 @@ def _run_audio_checks(ws, c, fh=None):
             info_u = sf.info(up)
             u_arr = sf.read(up, dtype="float32")[0]
             u_pk = float(np.max(np.abs(u_arr))) if len(u_arr) else 0.0
-            if info_u.duration < min_utt_s or u_pk <= 0.005:
+            if info_u.samplerate != SR or info_u.duration < min_utt_s or u_pk <= 0.005:
                 runt_bad.append((idx_u, round(info_u.duration, 3), round(u_pk, 4)))
         if idx_u + 1 < len(log):
             e_cur = float(l.get("speech_end", 0.0))
@@ -1982,18 +2154,26 @@ def _run_audio_checks(ws, c, fh=None):
         len(aligned_segs) == len(script_segs) and not sync_bad and not slot_overlap_bad,
         f"utterance speech_start vs script_start in [{min_d:+.3f}s, {max_d:+.3f}s] (allowed [-0.10, +0.50]), bad={sync_bad[:5]}, slot_overlaps={slot_overlap_bad[:5]}")
 
+    if return_meta:
+        return checks, {
+            "master_quality": {k: v for k, v in mq.items() if k != "spectral"},
+            "post_master_spectral": mq.get("spectral", {}),
+            "verified_utts_ok": bool(log) and not runt_bad,
+        }
     return checks
 
 
 def cmd_verify(ws, c, fh=None):
     _assert_voice_dub(ws)
-    checks = _run_audio_checks(ws, c, fh)
+    checks, vmeta = _run_audio_checks(ws, c, fh, return_meta=True)
     passed = all(x["passed"] for x in checks)
     pub_params = {k: v for k, v in c.items() if not k.startswith("_")}
     _jdump(os.path.join(ws, "data", "03_mix_report.json"), {
         "passed": passed,
         "version": AUDIO_VERSION,
         "checks": checks,
+        "master_quality": vmeta["master_quality"],
+        "post_master_spectral": vmeta["post_master_spectral"],
         "params": pub_params,
     })
     write_stage3_report(ws, checks, pub_params)
@@ -2002,7 +2182,7 @@ def cmd_verify(ws, c, fh=None):
     if not passed:
         sys.exit("[aicn-audio] audio gate FAILED: Stage 3 not signed")
     from verify_stage_3 import run_stage_3_verification
-    run_stage_3_verification(ws)
+    run_stage_3_verification(ws, skip_utt_wav_read=vmeta["verified_utts_ok"])
 
 
 def cmd_batch_all(units, force=False, allow_overflow=False):

@@ -1,4 +1,4 @@
-# AICN Drama Localization Plugin (`aicn` · v3.1.1) — Workspace Routing & Non-Bypass Rules
+# AICN Drama Localization Plugin (`aicn` · v3.2.0) — Workspace Routing & Non-Bypass Rules
 
 Applies whenever working on Chinese (`红果`/`抖音`/`B站`) or English (`DramaDunyam`) short-drama Vietnamese dubbing, or inside any workspace containing `series_bible.json`, `source_inbox/`, `units/`, `02_bilingual_script.json`, or `deliverables/final_*_full_vi.mp4`.
 

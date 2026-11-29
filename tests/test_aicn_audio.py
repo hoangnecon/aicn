@@ -180,9 +180,7 @@ class SignalAndTiming(unittest.TestCase, _TempEnvMixin):
             out = np.zeros_like(x, dtype=np.float64)
             for ch in range(2):
                 _, _, Z = stft(x[:, ch], self.sr, nperseg=self.m.NFFT, noverlap=self.m.NFFT - self.m.HOP)
-                G = np.ones((Z.shape[0], Z.shape[1]))
-                for k, ii in enumerate(idx):
-                    G[ii] = g[k, :Z.shape[1]]
+                G = self.m._band_gain_to_bins(g[:, :Z.shape[1]], band_of_bin)
                 _, yr = istft(Z * G, self.sr, nperseg=self.m.NFFT, noverlap=self.m.NFFT - self.m.HOP)
                 out[:, ch] = yr[:len(x)]
             return out

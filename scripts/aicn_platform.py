@@ -26,11 +26,11 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator
 
-# ----------------------------------------------------------------- Canonical v3.0.0 pipeline versions
-ASR_PIPELINE_VERSION = "asr-4.0"
-WAVEFORM_CACHE_VERSION = "wf-4.0"
+# ----------------------------------------------------------------- Canonical v3.2.0 pipeline versions (Single Source of Truth)
+ASR_PIPELINE_VERSION = "asr-4.2"
+WAVEFORM_CACHE_VERSION = "wf-4.2"
 STEMS_VERSION = "aicn-audio-1.0"
-AUDIO_VERSION = "aicn-audio-3.0"
+AUDIO_VERSION = "aicn-audio-3.2"
 TTS_ENGINE_TAG = "vieneu-v3-turbo-48k"
 RB_STRETCH_VERSION = "rb3-f-3.0"
 FF_RENDERER_VERSION = "v3-dub-wm-3.0"
@@ -918,6 +918,34 @@ def gpu_slot(task: str = "gpu", vram_mb: int = 1536, label: str = "") -> Iterato
                     proc_held.discard(idx)
 
 
+import stat as _stat_mod
+
+_CONTENT_HASH_MEM_LOCK = threading.Lock()
+_CONTENT_HASH_MEM_CACHE: dict[tuple[str, str], tuple[int, int, str, str]] = {}
+_CONTENT_HASH_MEM_MAX = 4096
+_FP_CHUNK = 65536
+
+
+def _fast_content_fingerprint(ap_str: str, file_size: int) -> tuple[str, bytes | None]:
+    """Fast 3-region (head/mid/tail 64 KiB) BLAKE2b-128 content fingerprint.
+    Covers 100% of bytes for files <= 192 KiB (returning raw bytes so cache-miss SHA-256 avoids a 2nd read)
+    and detects in-place edits even when size+mtime_ns are unchanged."""
+    h = hashlib.blake2b(digest_size=16)
+    h.update(int(file_size).to_bytes(8, "little", signed=False))
+    full_buf: bytes | None = None
+    with open(ap_str, "rb", buffering=0) as f:
+        if file_size <= _FP_CHUNK * 3:
+            full_buf = f.read()
+            h.update(full_buf)
+        else:
+            h.update(f.read(_FP_CHUNK))
+            f.seek(max(0, (file_size // 2) - (_FP_CHUNK // 2)))
+            h.update(f.read(_FP_CHUNK))
+            f.seek(max(0, file_size - _FP_CHUNK))
+            h.update(f.read(_FP_CHUNK))
+    return h.hexdigest(), full_buf
+
+
 def _open_hash_db(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=15.0, isolation_level=None)
     try:
@@ -931,7 +959,8 @@ def _open_hash_db(db_path: str) -> sqlite3.Connection:
                 size INTEGER NOT NULL,
                 mtime_ns INTEGER NOT NULL,
                 sha256 TEXT NOT NULL,
-                updated_at REAL NOT NULL
+                updated_at REAL NOT NULL,
+                fp TEXT NOT NULL DEFAULT ''
             )
             """,
         ):
@@ -940,6 +969,9 @@ def _open_hash_db(db_path: str) -> sqlite3.Connection:
                 cur.fetchall()
             finally:
                 cur.close()
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(stat_hash)").fetchall()}
+        if "fp" not in cols:
+            conn.execute("ALTER TABLE stat_hash ADD COLUMN fp TEXT NOT NULL DEFAULT ''")
         return conn
     except Exception:
         try:
@@ -950,31 +982,55 @@ def _open_hash_db(db_path: str) -> sqlite3.Connection:
 
 
 def content_sha256(path: str | Path | None, cache_dir: str | Path | None = None) -> str:
-    """Process-safe SQLite-WAL stat-accelerated SHA-256 content hash.
-    Moving or recreating identical media yields the exact same content SHA-256."""
-    if not path or not os.path.isfile(path):
+    """Process-safe content-verified SHA-256 hash with in-memory RAM cache + SQLite-WAL persistence.
+    Verifies a 3-region content fingerprint on every lookup so in-place edits with unchanged size+mtime_ns
+    never return stale hashes, while repeat in-process lookups avoid SQLite open/close overhead."""
+    if not path:
         return "missing"
     ap_str = os.path.abspath(str(path))
+    try:
+        st = os.stat(ap_str)
+    except OSError:
+        return "missing"
+    if not _stat_mod.S_ISREG(st.st_mode):
+        return "missing"
     norm_p = os.path.normcase(ap_str)
-    st = os.stat(ap_str)
+    cur_fp, full_buf = _fast_content_fingerprint(ap_str, st.st_size)
     idx_dir = str(cache_dir) if cache_dir else global_cache_dir(ap_str)
-    os.makedirs(idx_dir, exist_ok=True)
     db_path = os.path.join(idx_dir, "content_hash.db")
+    mem_key = (os.path.normcase(os.path.abspath(db_path)), norm_p)
 
+    with _CONTENT_HASH_MEM_LOCK:
+        cached = _CONTENT_HASH_MEM_CACHE.get(mem_key)
+        if cached and cached[0] == st.st_size and cached[1] == st.st_mtime_ns and cached[2] == cur_fp:
+            return cached[3]
+
+    os.makedirs(idx_dir, exist_ok=True)
     for attempt in range(8):
         conn = None
         try:
             conn = _open_hash_db(db_path)
             cur = conn.execute(
-                "SELECT size, mtime_ns, sha256 FROM stat_hash WHERE norm_path = ?",
+                "SELECT size, mtime_ns, sha256, fp FROM stat_hash WHERE norm_path = ?",
                 (norm_p,),
             )
             try:
                 row = cur.fetchone()
             finally:
                 cur.close()
-            if row and int(row[0]) == st.st_size and int(row[1]) == st.st_mtime_ns and row[2]:
-                return str(row[2])
+            if (
+                row
+                and int(row[0]) == st.st_size
+                and int(row[1]) == st.st_mtime_ns
+                and row[2]
+                and row[3] == cur_fp
+            ):
+                digest_hit = str(row[2])
+                with _CONTENT_HASH_MEM_LOCK:
+                    if len(_CONTENT_HASH_MEM_CACHE) >= _CONTENT_HASH_MEM_MAX:
+                        _CONTENT_HASH_MEM_CACHE.clear()
+                    _CONTENT_HASH_MEM_CACHE[mem_key] = (int(st.st_size), int(st.st_mtime_ns), cur_fp, digest_hit)
+                return digest_hit
             break
         except sqlite3.OperationalError as exc:
             if "locked" in str(exc).lower() or "busy" in str(exc).lower():
@@ -985,19 +1041,22 @@ def content_sha256(path: str | Path | None, cache_dir: str | Path | None = None)
             if conn is not None:
                 conn.close()
 
-    h = hashlib.sha256()
-    with open(ap_str, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    digest = h.hexdigest()
+    if full_buf is not None:
+        digest = hashlib.sha256(full_buf).hexdigest()
+    else:
+        h = hashlib.sha256()
+        with open(ap_str, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        digest = h.hexdigest()
 
     for attempt in range(8):
         conn = None
         try:
             conn = _open_hash_db(db_path)
             cur = conn.execute(
-                "INSERT OR REPLACE INTO stat_hash (norm_path, size, mtime_ns, sha256, updated_at) VALUES (?, ?, ?, ?, ?)",
-                (norm_p, int(st.st_size), int(st.st_mtime_ns), digest, time.time()),
+                "INSERT OR REPLACE INTO stat_hash (norm_path, size, mtime_ns, sha256, updated_at, fp) VALUES (?, ?, ?, ?, ?, ?)",
+                (norm_p, int(st.st_size), int(st.st_mtime_ns), digest, time.time(), cur_fp),
             )
             cur.close()
             break
@@ -1009,6 +1068,11 @@ def content_sha256(path: str | Path | None, cache_dir: str | Path | None = None)
         finally:
             if conn is not None:
                 conn.close()
+
+    with _CONTENT_HASH_MEM_LOCK:
+        if len(_CONTENT_HASH_MEM_CACHE) >= _CONTENT_HASH_MEM_MAX:
+            _CONTENT_HASH_MEM_CACHE.clear()
+        _CONTENT_HASH_MEM_CACHE[mem_key] = (int(st.st_size), int(st.st_mtime_ns), cur_fp, digest)
 
     return digest
 

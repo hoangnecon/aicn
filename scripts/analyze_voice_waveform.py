@@ -33,7 +33,7 @@ except ImportError:
     ap = None
 
 
-WAVEFORM_CACHE_VERSION = "wf-4.1"
+WAVEFORM_CACHE_VERSION = getattr(ap, "WAVEFORM_CACHE_VERSION", "wf-4.2")
 
 
 def decode_audio_16k(input_path: str, af_filter: str = "") -> np.ndarray:
@@ -180,11 +180,11 @@ def find_timestamp_violations(segments: list, min_dur_s: float = 0.15, min_gap_s
 
 
 def _bandpass_in_ram(x: np.ndarray, lo_hz: float, hi_hz: float, sr: int = 16000, order: int = 4) -> np.ndarray:
-    """Fast zero-disk 4th-order Butterworth SOS bandpass filter in RAM (-24 dB/oct isolation)."""
+    """Fast zero-disk 4th-order Butterworth SOS bandpass filter in RAM (float64 IIR for pole stability)."""
     from scipy.signal import butter, sosfilt
     nyq = 0.5 * sr
     sos = butter(order, [max(10.0, lo_hz) / nyq, min(nyq * 0.95, hi_hz) / nyq], btype="band", output="sos")
-    return sosfilt(sos, np.asarray(x, dtype=np.float32)).astype(np.float32)
+    return sosfilt(sos, np.asarray(x, dtype=np.float64)).astype(np.float32)
 
 
 def _local_rms_norm(x: np.ndarray, sr: int = 16000, win_s: float = 0.10, floor: float = 0.035) -> np.ndarray:
@@ -597,77 +597,61 @@ def compute_voice_mask_and_bursts(
         tel_vs_hi_arr = np.zeros(n_hops, dtype=np.float32)
         has_raw_tel = False
 
-    voice_mask = np.zeros(n_hops, dtype=bool)
+    voc_mod = _sliding_mod_cv(v_rms_arr, 10)
+    is_normal_arr = (
+        (v_rms_arr > normal_thresh)
+        & (zcr_arr >= 0.015)
+        & (
+            (zcr_arr <= 0.35)
+            | ((v_rms_arr > 0.035) & (zcr_arr <= 0.58))
+            | ((voc_mod >= 0.14) & (zcr_arr <= 0.55))
+        )
+    )
+    is_whisper_arr = (
+        (v_rms_arr >= whisper_lo)
+        & (v_rms_arr <= whisper_hi)
+        & (zcr_arr >= 0.015)
+        & (zcr_arr <= 0.50)
+        & (~is_normal_arr)
+    )
+    if has_raw_tel:
+        is_phone_arr = (
+            (rt_rms_arr > max(0.004, voc_floor * 1.8))
+            & (rt_rms_arr > v_rms_arr * 1.35)
+            & (tel_vs_hi_arr > 2.2)
+            & (t_zcr_arr >= 0.02)
+            & (t_zcr_arr <= 0.38)
+        )
+    else:
+        is_phone_arr = (t_rms_arr > 0.12) & (v_rms_arr > 0.006) & (zcr_arr >= 0.02) & (zcr_arr <= 0.38)
+
+    voice_mask = is_normal_arr | (
+        (t_rms_arr > 0.14)
+        & (v_rms_arr > max(0.008, voc_floor * 2.5))
+        & (zcr_arr >= 0.015)
+        & ((zcr_arr <= 0.35) | ((voc_mod >= 0.14) & (zcr_arr <= 0.55)))
+    )
+
+    any_act = is_normal_arr | is_whisper_arr | is_phone_arr
     raw_bursts = []
-    in_burst = False
-    b_i0 = 0
-    b_peak_voc = 0.0
-    b_peak_tel = 0.0
-    b_phone_hits = 0
-    b_whisper_hits = 0
-    b_normal_hits = 0
-
-    def _finalize_burst(i0, i1, peak_v, peak_t, n_ph, n_wh, n_nm):
-        if (i1 - i0) < 2:
-            return
-        raw_bursts.append({
-            "start": round(i0 * 0.05, 2),
-            "end": round(i1 * 0.05, 2),
-            "peak_voc_rms": round(float(peak_v), 4),
-            "peak_tel_rms": round(float(peak_t), 4),
-            "_i0": int(i0),
-            "_i1": int(i1),
-            "_ph": int(n_ph),
-            "_wh": int(n_wh),
-            "_nm": int(n_nm),
-        })
-
-    for i in range(n_hops):
-        v_rms = float(v_rms_arr[i])
-        t_rms = float(t_rms_arr[i])
-        zcr = float(zcr_arr[i])
-        t_zcr = float(t_zcr_arr[i])
-
-        is_normal = (v_rms > normal_thresh and 0.02 <= zcr <= 0.32)
-        is_whisper = (whisper_lo <= v_rms <= whisper_hi and 0.02 <= zcr <= 0.45 and not is_normal)
-        if has_raw_tel:
-            rt_rms = float(rt_rms_arr[i])
-            tel_vs_hi = float(tel_vs_hi_arr[i])
-            is_phone = (
-                rt_rms > max(0.004, voc_floor * 1.8)
-                and rt_rms > v_rms * 1.35
-                and tel_vs_hi > 2.2
-                and 0.02 <= t_zcr <= 0.36
-            )
-        else:
-            is_phone = (t_rms > 0.12 and v_rms > 0.006 and 0.02 <= zcr <= 0.35)
-
-        voice_mask[i] = is_normal or (t_rms > 0.14 and v_rms > max(0.008, voc_floor * 2.5) and 0.02 <= zcr <= 0.32)
-
-        if is_normal or is_whisper or is_phone:
-            if not in_burst:
-                in_burst = True
-                b_i0 = i
-                b_peak_voc = v_rms
-                b_peak_tel = t_rms
-                b_phone_hits = 1 if is_phone else 0
-                b_whisper_hits = 1 if is_whisper else 0
-                b_normal_hits = 1 if is_normal else 0
-            else:
-                b_peak_voc = max(b_peak_voc, v_rms)
-                b_peak_tel = max(b_peak_tel, t_rms)
-                if is_phone:
-                    b_phone_hits += 1
-                if is_whisper:
-                    b_whisper_hits += 1
-                if is_normal:
-                    b_normal_hits += 1
-        elif in_burst:
-            _finalize_burst(b_i0, i, b_peak_voc, b_peak_tel, b_phone_hits, b_whisper_hits, b_normal_hits)
-            in_burst = False
-
-    if in_burst:
-        _finalize_burst(b_i0, n_hops, b_peak_voc, b_peak_tel, b_phone_hits, b_whisper_hits, b_normal_hits)
+    if any_act.any():
+        padded = np.concatenate(([False], any_act, [False]))
+        starts = np.flatnonzero(padded[1:] & (~padded[:-1]))
+        ends = np.flatnonzero((~padded[1:]) & padded[:-1])
+        for i0, i1 in zip(starts, ends):
+            if (i1 - i0) < 2:
+                continue
+            raw_bursts.append({
+                "start": round(int(i0) * 0.05, 2),
+                "end": round(int(i1) * 0.05, 2),
+                "peak_voc_rms": round(float(np.max(v_rms_arr[i0:i1])), 4),
+                "peak_tel_rms": round(float(np.max(t_rms_arr[i0:i1])), 4),
+                "_i0": int(i0),
+                "_i1": int(i1),
+                "_ph": int(is_phone_arr[i0:i1].sum()),
+                "_wh": int(is_whisper_arr[i0:i1].sum()),
+                "_nm": int(is_normal_arr[i0:i1].sum()),
+            })
 
     grouped = []
     for b in raw_bursts:
@@ -1047,31 +1031,35 @@ def analyze_waveform_and_clauses(workspace: str, target_segments_path: str = Non
     print(f"[PLAN] Analyzing Multi-Band Acoustic Waveform (50ms hop) + Onset Sync in {ws}", flush=True)
     wf_sig = hashlib.sha256(
         f"{WAVEFORM_CACHE_VERSION}|{_fast_file_sig(audio_src)}|{_fast_file_sig(vocals_path)}".encode()
-    ).hexdigest()[:16]
-    cache_dir = os.path.join(ws, ".cache")
-    wf_meta_p = os.path.join(cache_dir, f"waveform_features_{wf_sig}.json")
-    wf_mask_p = os.path.join(cache_dir, f"waveform_features_{wf_sig}.npy")
+    ).hexdigest()[:24]
+    if ap is not None and hasattr(ap, "global_cache_path"):
+        wf_meta_p = ap.global_cache_path("waveform", wf_sig, ".json", hint_path=ws)
+        wf_mask_p = ap.global_cache_path("waveform", wf_sig, ".npy", hint_path=ws)
+    else:
+        cache_dir = os.path.join(ws, ".cache")
+        os.makedirs(cache_dir, exist_ok=True)
+        wf_meta_p = os.path.join(cache_dir, f"waveform_features_{wf_sig}.json")
+        wf_mask_p = os.path.join(cache_dir, f"waveform_features_{wf_sig}.npy")
 
     if os.path.exists(wf_meta_p) and os.path.exists(wf_mask_p):
         with open(wf_meta_p, "r", encoding="utf-8") as cf:
             cmeta = json.load(cf)
         voice_mask = np.load(wf_mask_p).astype(bool)
         merged_bursts = cmeta["merged_bursts"]
-        print(f"[CACHE] Waveform features hit ({wf_sig}) -> skipped ffmpeg decode", flush=True)
+        print(f"[CACHE] Global waveform features hit ({wf_sig[:12]}) -> skipped ffmpeg decode", flush=True)
     else:
-        tel_arr = decode_audio_16k(
-            audio_src,
-            af_filter="highpass=f=280,lowpass=f=3600,dynaudnorm=f=75:g=15:p=0.92:m=12.0",
-        )
         raw_arr = decode_audio_16k(audio_src)
         raw_tel_arr = _bandpass_in_ram(raw_arr, 300.0, 3400.0, sr=16000)
+        tel_arr = _local_rms_norm(_bandpass_in_ram(raw_arr, 280.0, 3600.0, sr=16000), sr=16000, floor=0.030)
         voc_arr = decode_audio_16k(vocals_path) if os.path.exists(vocals_path) else raw_arr
 
         voice_mask, merged_bursts = compute_voice_mask_and_bursts(
             voc_arr, tel_arr, raw_tel_arr=raw_tel_arr, raw_arr=raw_arr, sr=16000
         )
-        os.makedirs(cache_dir, exist_ok=True)
-        np.save(wf_mask_p, voice_mask)
+        os.makedirs(os.path.dirname(os.path.abspath(wf_mask_p)), exist_ok=True)
+        tmp_npy = f"{wf_mask_p}.{os.getpid()}.tmp.npy"
+        np.save(tmp_npy, voice_mask)
+        os.replace(tmp_npy, wf_mask_p)
         _atomic_write_json(wf_meta_p, {
             "sig": wf_sig,
             "version": WAVEFORM_CACHE_VERSION,

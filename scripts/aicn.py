@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-aicn.py - incremental build & localization engine for the AICN v3.1.1 multi-provider plugin.
+aicn.py - incremental build & localization engine for the AICN v3.2.0 multi-provider plugin.
 
 Provides unified CLI subcommands across all pipeline stages and user intents:
 

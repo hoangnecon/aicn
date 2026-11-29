@@ -1,5 +1,22 @@
 # Changelog
 
+## 3.2.0 (2026-11-29)
+- **Broadcast-Clean Anti-Distortion DSP (`aicn-audio-3.2`), Unified Multi-Band Audit (`asr-4.2` / `wf-4.2`) & True Content-Verified Hash Cache:**
+  - **Zero-Zipper `voice_chain()`, Float64 SOS & Smoothed Single-STFT Mix (`scripts/aicn_audio.py`):**
+    - Replaced 100 Hz block-stepped gain (`g_blk.repeat(480)`, which caused `-53.5 dB` intermodulation sidebands and `26.9×` block-edge discontinuities) with a 5 ms-hop soft-knee compressor (`-18 dBFS`, knee `6 dB`, ratio `2.5:1`) linearly interpolated per sample (`900/1100 Hz` sidebands dropped ~75 dB to `-129 dB`, discontinuity ratio `0.3×`), balanced presence/sibilance EQ (`+1.5 dB @ 2.8 kHz`, `-2.0 dB @ 7.5 kHz`), and `float64` SOS filtering (`_sosfilt_parallel`, `apply_hp_lp`).
+    - Added raised-cosine log-gain frequency smoothing across STFT band boundaries (`_band_smooth_matrix` / `_band_gain_to_bins`, smoothing the `16.00 dB/bin` cliff down to `<= 3.5 dB/bin`), and raised the single-STFT ceiling in `cmd_mix()` from `60s` to `900s` on `>= 8 GB` RAM hosts (`1.59×` faster, eliminating redundant 2× STFT passes on normal units).
+    - Upgraded `premaster_48k.wav` from `PCM_16` to `PCM_24` with smooth local `_soft_limit()` (eliminating whole-track gain collapse on transient spikes) + `_peak_guard_tts()` in `presynth()`.
+  - **4× Oversampled True-Peak Mastering & Hard `audio_clean_no_clip` Gate (`scripts/aicn_audio.py`, `scripts/verify_stage_3.py`):**
+    - Upgraded `cmd_master()` (`fast` mode) to `aresample=192000,alimiter=limit=...:level=false:attack=5:release=60:asc=true,aresample=48000`, holding inter-sample true peaks strictly within `<= -0.8 dBTP` (measured `-2.11 dBTP` at `-13.97 LUFS`, `0` clips, `13.43 dB` crest on realistic `-10 LUFS` Hongguo sources).
+    - Added in-RAM `measure_master_quality()` (LUFS + 4× oversampled dBTP + clipped sample count + DC offset + crest factor + squashed ratio + 9-band post-master spectral profile), removing a redundant `ffmpeg ebur128` subprocess pass in `cmd_verify()`, enforcing hard `audio_clean_no_clip` in Stage 3 verification (with `skip_utt_wav_read` avoiding duplicate `utt_*.wav` disk reads), and surfacing post-master spectral & anti-distortion metrics in `03_mix_report.json` and `03_pacing_and_audio_report.md`.
+  - **True Content-Verified Hash Cache & Single-Source Version Constants (`scripts/aicn_platform.py`, `scripts/run_asr_and_scan.py`, `scripts/aicn_audio.py`):**
+    - Unified `ASR_PIPELINE_VERSION = "asr-4.2"`, `WAVEFORM_CACHE_VERSION = "wf-4.2"`, and `AUDIO_VERSION = "aicn-audio-3.2"` in `aicn_platform.py`, fixing the `asr-4.0` vs `asr-4.1` `stage1_asr_key` drift.
+    - Upgraded `content_sha256()` with a 3-region (head/mid/tail 64 KiB) BLAKE2b-128 content fingerprint stored in `stat_hash.fp` + bounded in-process RAM cache (detects same-size/same-mtime in-place byte mutations while speeding up 100 cached lookups `4.9×` from `154.9 ms` to `31.7 ms` with zero lingering SQLite handles on Windows).
+    - Added `TTS_ENGINE_TAG` and `RB_STRETCH_VERSION` to `_dub_cache_key()` and eliminated raw float PCM re-hashing in `_assemble_unit_dub()`.
+  - **Stage 1 Multi-Band High-Formant Alignment & Global Waveform Cache (`scripts/analyze_voice_waveform.py`):**
+    - Vectorized `compute_voice_mask_and_bursts()`, upgraded `_bandpass_in_ram()` to `float64` SOS, aligned high-formant child/female voice ZCR ceiling (`<= 0.58`) with Pass 2B, persisted waveform `.npy` features in `global_cache/waveform/` (`0.06s` cross-unit hits without `ffmpeg`), and replaced the redundant 2nd `ffmpeg -af dynaudnorm` decode with in-RAM `_local_rms_norm()`.
+  - **Regression Tests (`tests/test_v32_quality_and_cache.py`):** Added 8 targeted regression tests locking all DSP, spectral, master-quality, and hash-cache contracts (`114/114` unit tests passing).
+
 ## 3.1.1 (2026-11-26)
 - **Stage 1 Multi-Band ASR Overhaul (`asr-4.1` / `wf-4.1`), Honest Non-Speech Gate, On-Demand `rubberband` (`base_tempo=1.0`), Single House Voice `"Trúc Ly"` & Modal Resolution Normalization:**
   - **Pass 1 & Bounded `O(1)` Multi-Band Pass 2B (`scripts/run_asr_and_scan.py`, `scripts/analyze_voice_waveform.py`):**

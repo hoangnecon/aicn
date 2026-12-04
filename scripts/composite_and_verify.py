@@ -18,6 +18,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 from cicd_gate import require_gate, sha256_file
+from extract_audit_frames import build_contact_sheet
 try:
     import aicn_platform as ap
 except ImportError:
@@ -109,8 +110,24 @@ def main():
     with ThreadPoolExecutor(max_workers=min(4, max(1, len(tasks)))) as ex:
         manifest_frames = list(ex.map(_extract_one, tasks))
 
+    cs_meta = build_contact_sheet(
+        manifest_frames,
+        ws,
+        os.path.join(qa_dir, "qa_contact_sheet.jpg"),
+        title="AICN Stage 5 QA Contact Sheet",
+        cols=4,
+    )
+    if cs_meta is not None:
+        print(
+            f"[CONTACT SHEET] {cs_meta['rel_path']} ({cs_meta['rows']}x{cs_meta['cols']}, "
+            f"{cs_meta['width']}x{cs_meta['height']})",
+            flush=True,
+        )
+
     manifest_path = os.path.join(ws, "data", "04_qa_frames_manifest.json")
     manifest_payload = {"num_frames": len(manifest_frames), "frames": manifest_frames}
+    if cs_meta is not None:
+        manifest_payload["contact_sheet"] = cs_meta
     if ap is not None and hasattr(ap, "atomic_write_json"):
         ap.atomic_write_json(manifest_path, manifest_payload)
     else:
@@ -118,7 +135,7 @@ def main():
             json.dump(manifest_payload, f, indent=2)
 
     print(f"[STAGING LOCKED] Staging MP4 written to {staging_mp4} and {len(manifest_frames)} QA frames extracted in {time.time()-t0:.2f}s.", flush=True)
-    print("[NEXT] Inspect frames/qa/frame_*.jpg with `read_file` for watermark/visual sanity, complete 04_qa_review_report.md, and run verify_stage_5.py.", flush=True)
+    print("[NEXT] Inspect frames/qa/qa_contact_sheet.jpg (or frames/qa/frame_*.jpg) with `read_file` for watermark/visual sanity, complete 04_qa_review_report.md, and run verify_stage_5.py.", flush=True)
 
 
 if __name__ == "__main__":

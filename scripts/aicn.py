@@ -543,19 +543,23 @@ def _resolve_unit_asr_meta(ws, cfg=None):
     return str(model), str(src_lang)
 
 
-def stage1_key(ws, model=None, source_lang=None):
+def stage1_key(ws, model=None, source_lang=None, mode=None):
     src = os.path.join(ws, "source", "master_source.mp4")
     voc = os.path.join(ws, "media", "stems", "vocals.wav")
     det_model, det_lang = _resolve_unit_asr_meta(ws)
+    if mode is None:
+        asr_cache = jload(os.path.join(ws, ".cache", "stage1_asr_cache.json"), {}) or {}
+        mode = asr_cache.get("mode")
     return ap.stage1_asr_key(
         ap.content_sha256(src),
         ap.content_sha256(voc),
         model or det_model,
         source_lang or det_lang,
+        mode=mode,
     )
 
 
-def ff_render_key(ws, enc=None, wm=None, width=1920, height=1080):
+def ff_render_key(ws, enc=None, wm=None, width=1920, height=1080, target_fps=None, src_fps=None):
     enc = enc or resolve_encode({})
     src = os.path.join(ws, "source", "master_source.mp4")
     audio = os.path.join(ws, "media", "master_audio_48k.wav")
@@ -573,7 +577,11 @@ def ff_render_key(ws, enc=None, wm=None, width=1920, height=1080):
             wm.get("scale", 1.0),
             [wm["tl_x"], wm["tl_y"], wm["tr_mx"], wm["tr_y"]],
         )
-    enc_effective = enc if wm else {"vcodec": "copy"}
+    enc_effective = dict(enc) if wm else {"vcodec": "copy"}
+    if target_fps and src_fps and abs(float(target_fps) - float(src_fps)) > 0.05:
+        if not wm:
+            enc_effective = dict(enc)
+        enc_effective["fps"] = target_fps
     key = ap.render_key(src_sha, audio_sha, wm_key, enc_effective)
     parts = {
         "wm": wm_key,
@@ -596,14 +604,28 @@ def resolve_target_dims(ws, prof, cfg=None):
     return int(prof.get("width", 1920)), int(prof.get("height", 1080))
 
 
+def resolve_target_fps(ws, prof, cfg=None):
+    """Return optional target FPS from Series Hub target_fps if configured."""
+    hub = resolve_unit_hub(ws, cfg)
+    if hub:
+        scfg = jload(os.path.join(hub, "config", "series_config.json"), {}) or {}
+        tf = scfg.get("target_fps")
+        if tf is not None and float(tf) > 1.0:
+            val = float(tf)
+            return int(val) if abs(val - round(val)) < 1e-3 else round(val, 3)
+    return None
+
+
 def cmd_plan(a, quiet=False):
     ws = os.path.abspath(a.unit)
     prof, eps, cues, cfg = load_unit(ws)
     state = jload(os.path.join(ws, ".cache", "build_state.json"), {}) or {}
     enc = resolve_encode(cfg, getattr(a, "codec", None), getattr(a, "quality", None))
     W, H = resolve_target_dims(ws, prof, cfg)
+    src_fps = resolve_fps(ws, prof)
+    target_fps = resolve_target_fps(ws, prof, cfg)
     wm = resolve_watermark(ws, getattr(a, "brand_dir", None), width=W)
-    parts, key = ff_render_key(ws, enc, wm, width=W, height=H)
+    parts, key = ff_render_key(ws, enc, wm, width=W, height=H, target_fps=target_fps, src_fps=src_fps)
     prev = state.get("render", {})
     staging = os.path.exists(os.path.join(ws, "media", ".staging_render.mp4"))
     if prev.get("key") == key and staging:
@@ -724,10 +746,13 @@ def build_cached_watermark_strip(wm, width, height, hint_path=None):
     return overlay_png, wm_key
 
 
-def render_ffmpeg(ws, prof, audio, out, enc=None, wm=None, target_w=0, target_h=0):
+def render_ffmpeg(ws, prof, audio, out, enc=None, wm=None, target_w=0, target_h=0, target_fps=None):
     """Mux source video + 48kHz master audio + optional cached tight-strip watermark (lock-free hardware encode)."""
     enc = enc or resolve_encode({})
-    fps = resolve_fps(ws, prof)
+    src_fps = resolve_fps(ws, prof)
+    need_fps = bool(target_fps and abs(float(target_fps) - float(src_fps)) > 0.05)
+    fps = target_fps if need_fps else src_fps
+    fps_str = str(int(round(fps))) if abs(float(fps) - round(float(fps))) < 1e-2 else f"{float(fps):.3f}"
     src_mp4 = os.path.join(ws, "source", "master_source.mp4")
     has_audio = os.path.exists(audio)
     ff_bin = ap.find_tool("ffmpeg")
@@ -742,7 +767,7 @@ def render_ffmpeg(ws, prof, audio, out, enc=None, wm=None, target_w=0, target_h=
     H = int(target_h or src_h)
     need_scale = (W != src_w or H != src_h)
 
-    if wm or need_scale:
+    if wm or need_scale or need_fps:
         overlay_png = build_cached_watermark_strip(wm, W, H, hint_path=ws)[0] if wm else None
         filters = ap.probe_ffmpeg_filters(ff_bin)
         use_cuda_overlay = (
@@ -752,7 +777,7 @@ def render_ffmpeg(ws, prof, audio, out, enc=None, wm=None, target_w=0, target_h=
             and filters.get("hwupload_cuda")
             and os.environ.get("AICN_NO_CUDA_OVERLAY") != "1"
         )
-        scale_prefix = f"scale={W}:{H}:flags=bicubic," if need_scale else ""
+        scale_prefix = (f"scale={W}:{H}:flags=bicubic," if need_scale else "") + (f"fps={fps_str}," if need_fps else "")
 
         def _build_wm_cmd(cuda_mode):
             c = [ff_bin, "-v", "error", "-y"]
@@ -775,7 +800,7 @@ def render_ffmpeg(ws, prof, audio, out, enc=None, wm=None, target_w=0, target_h=
                         f"[{wm_idx}:v]format=yuva420p,hwupload_cuda[wm];"
                         f"[base][wm]overlay_cuda=0:0:eof_action=repeat[v]"
                     )
-                elif need_scale:
+                elif need_scale or need_fps:
                     fg = f"[0:v]{scale_prefix}format=yuv420p[base];[base][{wm_idx}:v]overlay=0:0:eof_action=repeat:format=auto,format={enc['pix_fmt']}[v]"
                 else:
                     fg = f"[0:v][{wm_idx}:v]overlay=0:0:eof_action=repeat:format=auto,format={enc['pix_fmt']}[v]"
@@ -784,7 +809,8 @@ def render_ffmpeg(ws, prof, audio, out, enc=None, wm=None, target_w=0, target_h=
             c += ["-filter_complex", fg, "-map", "[v]"]
             c += ["-map", f"{audio_idx}:a", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"] if audio_idx is not None else ["-an"]
             c += ap.build_vcodec_args(enc)
-            c += ["-g", str(int(round(fps * 2))), "-fps_mode", "passthrough", "-sn", "-movflags", "+faststart", part_out]
+            fps_mode_args = ["-fps_mode", "cfr", "-r", fps_str] if need_fps else ["-fps_mode", "passthrough"]
+            c += ["-g", str(int(round(fps * 2))), *fps_mode_args, "-sn", "-movflags", "+faststart", part_out]
             return c
 
         try:
@@ -832,9 +858,12 @@ def cmd_render(a):
     prof, eps, cues, cfg = load_unit(ws)
     enc = resolve_encode(cfg, getattr(a, "codec", None), getattr(a, "quality", None))
     W, H = resolve_target_dims(ws, prof, cfg)
+    src_fps = resolve_fps(ws, prof)
+    target_fps = resolve_target_fps(ws, prof, cfg)
+    need_fps = bool(target_fps and abs(float(target_fps) - float(src_fps)) > 0.05)
     wm = resolve_watermark(ws, getattr(a, "brand_dir", None), width=W)
     audio = os.path.join(ws, "media", "master_audio_48k.wav")
-    parts, key = ff_render_key(ws, enc, wm, width=W, height=H)
+    parts, key = ff_render_key(ws, enc, wm, width=W, height=H, target_fps=target_fps, src_fps=src_fps)
     out = os.path.join(ws, "media", ".staging_render.mp4")
     state = jload(os.path.join(ws, ".cache", "build_state.json"), {}) or {}
     prev = state.get("render", {})
@@ -842,7 +871,7 @@ def cmd_render(a):
         print("[render] unchanged -> staging is current")
         return
     t0 = time.time()
-    if not wm and W == int(prof.get("width", W)) and H == int(prof.get("height", H)):
+    if not wm and W == int(prof.get("width", W)) and H == int(prof.get("height", H)) and not need_fps:
         enc_desc = "stream-copy"
     elif "q" in enc:
         enc_desc = f"{enc['vcodec']}(q={enc['q']})"
@@ -853,11 +882,11 @@ def cmd_render(a):
     else:
         enc_desc = f"{enc['vcodec']}({enc.get('bitrate')})"
     print(f"[render] ffmpeg one pass, enc={enc_desc} wm={'on' if wm else 'off'} size={W}x{H} -> {out}", flush=True)
-    render_ffmpeg(ws, prof, audio, out, enc=enc, wm=wm, target_w=W, target_h=H)
+    render_ffmpeg(ws, prof, audio, out, enc=enc, wm=wm, target_w=W, target_h=H, target_fps=target_fps)
     sz_mb = os.path.getsize(out) / 1e6
     print(f"[render] ffmpeg {time.time() - t0:.1f}s -> {out} ({sz_mb:.1f} MB)")
     state["render"] = {"engine": "ffmpeg", "key": key, "parts": {k: h_obj(v) for k, v in parts.items()},
-                       "enc": enc if wm else {"vcodec": "copy"}, "wm": bool(wm), "renderer": FF_RENDERER_VERSION}
+                       "enc": enc if (wm or need_fps) else {"vcodec": "copy"}, "wm": bool(wm), "renderer": FF_RENDERER_VERSION}
     state["last_render"] = {"at": now(), "rendered": 1, "reused": 0, "output": "media/.staging_render.mp4",
                             "seconds": round(time.time() - t0, 1), "size_mb": round(sz_mb, 1)}
     jdump(os.path.join(ws, ".cache", "build_state.json"), state)
@@ -915,12 +944,16 @@ def cmd_verify_overlay(a):
         av_st_ok = abs(v_st - a_st) <= 0.12 or (bool(src_v) and abs((v_st - a_st) - src_offset) <= 0.12)
         frames_ok = True
         frame_note = ""
+        src_fps = resolve_fps(ws, prof)
+        target_fps = resolve_target_fps(ws, prof, cfg)
+        need_fps = bool(target_fps and abs(float(target_fps) - float(src_fps)) > 0.05)
         if not prof.get("is_vfr") and src_v and sv.get("nb_frames"):
             src_f = int(src_v.get("nb_frames") or 0)
             out_f = int(sv.get("nb_frames") or 0)
-            if src_f > 0 and out_f > 0:
-                frames_ok = abs(out_f - src_f) <= max(5, int(round(0.005 * src_f)))
-                frame_note = f", frames={out_f}/{src_f}"
+            exp_f = int(round(target_dur * float(target_fps))) if need_fps else src_f
+            if exp_f > 0 and out_f > 0:
+                frames_ok = abs(out_f - exp_f) <= max(5, int(round(0.005 * exp_f)))
+                frame_note = f", frames={out_f}/{exp_f}"
         av_sync_ok = dur_ok and av_dur_ok and av_st_ok and frames_ok
         av_detail = f"v={v_dur:.3f}s a={a_dur:.3f}s v_st={v_st:.3f}s a_st={a_st:.3f}s{frame_note}"
 
@@ -1183,12 +1216,50 @@ def cmd_run_series(a):
 
     t_all = time.time()
     if a.phase == "prep":
+        asr_mode = getattr(a, "asr_mode", "auto") or "auto"
         todo = [u for u in units if len(gate_status(u)) >= 2 and gate_status(u)[0] == "P" and gate_status(u)[1] != "P"]
-        print(f"[run-series] phase=prep hub={os.path.basename(hub)} batches={len(todo)}/{len(units)} dry_run={a.dry_run}", flush=True)
+        print(f"[run-series] phase=prep hub={os.path.basename(hub)} batches={len(todo)}/{len(units)} asr_mode={asr_mode} dry_run={a.dry_run}", flush=True)
         if todo:
             unit_arg = ",".join(todo)
-            _run(f"batch-separate({len(todo)})[{demucs_tag}]", [py, audio_py, "batch-separate", "--units", unit_arg])
-            _run(f"batch-asr({len(todo)})[{asr_tag}]", [py, os.path.join(s1_dir, "run_asr_and_scan.py"), "--units", unit_arg, "--skip-waveform"])
+            sep_cmd = [py, audio_py, "batch-separate", "--units", unit_arg]
+
+            def _run_ocr_prewarm():
+                t_o = time.time()
+                tag = f"batch-ocr({len(todo)})[CPU+NVDEC]"
+                print(f"[run-series] START {tag}", flush=True)
+                rc_ocr = 0
+                if not a.dry_run:
+                    ocr_py = os.path.join(s1_dir, "ocr_hardsub.py")
+                    for u in todo:
+                        src = os.path.join(u, "source", "master_source.mp4")
+                        try:
+                            res = subprocess.run(
+                                [py, ocr_py, "--video", src, "--workspace", u],
+                                check=False,
+                                env=ap.child_env_with_held_locks(),
+                            )
+                            if res.returncode != 0:
+                                rc_ocr = res.returncode
+                                print(f"[run-series] WARN {os.path.basename(u)} OCR prewarm rc={res.returncode} (batch-asr will fall back cleanly)", flush=True)
+                        except Exception as exc:
+                            rc_ocr = 1
+                            print(f"[run-series] WARN {os.path.basename(u)} OCR prewarm error: {exc}", flush=True)
+                print(f"[run-series] DONE  {tag} ({time.time() - t_o:.1f}s, rc={rc_ocr})", flush=True)
+                return rc_ocr
+
+            if asr_mode != "whisper":
+                with ThreadPoolExecutor(max_workers=2) as ex:
+                    fut_sep = ex.submit(_run, f"batch-separate({len(todo)})[{demucs_tag}]", sep_cmd)
+                    fut_ocr = ex.submit(_run_ocr_prewarm)
+                    fut_sep.result()
+                    fut_ocr.result()
+            else:
+                _run(f"batch-separate({len(todo)})[{demucs_tag}]", sep_cmd)
+
+            _run(
+                f"batch-asr({len(todo)})[{asr_tag}]",
+                [py, os.path.join(s1_dir, "run_asr_and_scan.py"), "--units", unit_arg, "--mode", asr_mode, "--skip-waveform"],
+            )
 
             def _prep_cpu(u):
                 bn = os.path.basename(u)
@@ -1362,7 +1433,7 @@ def cmd_doctor(a):
     probe = lambda mod: subprocess.run([py, "-c", f"import {mod}"], capture_output=True).returncode == 0
     m["python"] = {
         "path": py,
-        **{k: probe(k) for k in ("torch", "demucs", "vieneu", "mlx.core", "mlx_whisper", "faster_whisper", "soundfile")},
+        **{k: probe(k) for k in ("torch", "demucs", "vieneu", "mlx.core", "mlx_whisper", "faster_whisper", "soundfile", "rapidocr_onnxruntime", "sherpa_onnx")},
     }
     tool_names = ("ffmpeg", "ffprobe", "rubberband", "uvx", "node")
     m["tools"] = {t: ap.tool_exists(t) for t in tool_names}
@@ -2094,6 +2165,7 @@ def main():
     p = sp.add_parser("run-series"); p.add_argument("--hub", required=True)
     p.add_argument("--phase", choices=["prep", "produce"], required=True)
     p.add_argument("--units", default=None, help="comma-separated unit names to stream (e.g. unit_01_ep01_10,unit_02_ep11_20)")
+    p.add_argument("--asr-mode", choices=["auto", "ocr", "whisper"], default="auto", help="Stage 1 extraction mode (default: auto)")
     p.add_argument("--codec", choices=list(ENCODE_PRESETS), default=None)
     p.add_argument("--quality", type=int, default=None)
     p.add_argument("--brand-dir", default=None)

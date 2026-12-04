@@ -29,6 +29,8 @@ from typing import Any, Iterator
 # ----------------------------------------------------------------- Canonical v3.2.0 pipeline versions (Single Source of Truth)
 ASR_PIPELINE_VERSION = "asr-4.2"
 WAVEFORM_CACHE_VERSION = "wf-4.2"
+OCR_PIPELINE_VERSION = "ocr-1.0"
+DIAR_PIPELINE_VERSION = "diar-1.0"
 STEMS_VERSION = "aicn-audio-1.0"
 AUDIO_VERSION = "aicn-audio-3.2"
 TTS_ENGINE_TAG = "vieneu-v3-turbo-48k"
@@ -461,15 +463,23 @@ def stage1_asr_key(
     model: str,
     source_lang: str,
     asr_version: str = ASR_PIPELINE_VERSION,
+    mode: str | None = None,
+    ocr_version: str = OCR_PIPELINE_VERSION,
+    diar_version: str = DIAR_PIPELINE_VERSION,
 ) -> str:
     """Canonical content-addressed Stage 1 ASR cache key (zero path dependence)."""
-    return hash_obj({
+    payload: dict[str, Any] = {
         "v": asr_version,
         "src": src_sha,
         "voc": voc_sha,
         "model": model,
         "lang": source_lang,
-    })[:24]
+    }
+    if mode in ("auto", "ocr"):
+        payload["mode"] = mode
+        payload["ocr_v"] = ocr_version
+        payload["diar_v"] = diar_version
+    return hash_obj(payload)[:24]
 
 
 def stems_key(
@@ -1367,6 +1377,17 @@ def detect_asr_backend(py: str | None = None, gpu_info: dict[str, Any] | None = 
         return {"engine": "faster-cuda", "device": "cuda", "compute_type": "float16", "label": "faster-whisper (CUDA float16)"}
 
     return {"engine": "faster-cpu", "device": "cpu", "compute_type": "int8", "label": "faster-whisper (CPU int8)"}
+
+
+def detect_whisper_batch_size(gpu_info: dict[str, Any] | None = None) -> int:
+    """Select BatchedInferencePipeline batch_size based on CUDA VRAM capacity."""
+    info = gpu_info if gpu_info is not None else _cached_gpu_info()
+    if info.get("backend") == "cuda" or info.get("cuda") or info.get("ct2_cuda"):
+        vram_gb = float(info.get("vram_gb") or 0.0)
+        if vram_gb >= 10.0:
+            return 16
+        return 8
+    return 4
 
 
 def detect_demucs_backend(py: str | None = None, gpu_info: dict[str, Any] | None = None) -> dict[str, str]:

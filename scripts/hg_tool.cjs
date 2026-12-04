@@ -788,6 +788,10 @@ class UpstreamSdkClient {
     this.modelCache.set(key, { value, expiresAt: Date.now() + 2 * 60 * 1000 });
   }
 
+  invalidate(vid, contentType = '1004') {
+    this.modelCache.delete(this._cacheKey(String(vid), String(contentType)));
+  }
+
   _start() {
     if (this.proc || this.broken) return;
     const args = ['--serve'];
@@ -902,17 +906,61 @@ class UpstreamSdkClient {
   }
 }
 
+function isTransientDownloadError(err) {
+  const msg = String(err?.message || err || '');
+  const code = String(err?.code || err?.cause?.code || '');
+  if (/Invalid episode|ENOSPC|EACCES|Usage:/i.test(msg) || code === 'ENOSPC' || code === 'EACCES') {
+    return false;
+  }
+  if (['ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ENOTFOUND', 'EAI_AGAIN'].includes(code)) {
+    return true;
+  }
+  return /CDN HTTP (?:403|408|410|429|5\d{2})|fetch failed|timeout|timed out|aborted|ECONNRESET|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|socket hang up|ffprobe validation failed|No playable stream URL/i.test(msg);
+}
+
+async function downloadEpisodeWithRetry(
+  attemptFn,
+  {
+    maxAttempts = 3,
+    baseBackoffMs = 1500,
+    sleep = (ms) => new Promise(r => setTimeout(r, ms)),
+    onRetry = null,
+  } = {}
+) {
+  const totalAttempts = Math.max(1, Number(maxAttempts) || 1);
+  const baseMs = Math.max(0, Number(baseBackoffMs) || 0);
+  for (let attempt = 1; attempt <= totalAttempts; attempt++) {
+    try {
+      return await attemptFn(attempt);
+    } catch (err) {
+      if (attempt < totalAttempts && isTransientDownloadError(err)) {
+        const backoffMs = baseMs * Math.pow(2, attempt - 1);
+        if (typeof onRetry === 'function') {
+          await onRetry(attempt, err, backoffMs);
+        }
+        if (backoffMs > 0) {
+          await sleep(backoffMs);
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 async function cmdDownload(positional, flags) {
   const seriesId = positional[0];
   const outDir = flags.out || flags.dir;
   if (!seriesId || !outDir) {
-    throw new Error('Usage: hg_tool.cjs download <series_id> --out <dir> [--episodes 1-10|all] [--quality 1080p|720p|auto] [--content-type 1004|1001] [--delay-ms 1500]');
+    throw new Error('Usage: hg_tool.cjs download <series_id> --out <dir> [--episodes 1-10|all] [--quality 1080p|720p|auto] [--content-type 1004|1001] [--delay-ms 1500] [--retries 3] [--retry-backoff-ms 1500]');
   }
   const repoDir = resolveRepoDir(flags);
   const upstream = loadHongguo(flags);
   const { fetchEpisodeList, fetchCreatorAlbum, deriveKey, fetchAppPlayUrl, fetchPublicFallbackPlayUrl, UA } = upstream;
   const quality = flags.quality || '1080p';
   const delayMs = parseInt(flags['delay-ms'] || '1500', 10);
+  const retries = Math.max(1, parseInt(flags.retries || '3', 10) || 3);
+  const retryBackoffMs = Math.max(0, parseInt(flags['retry-backoff-ms'] ?? '1500', 10));
   const preferSdk = Boolean(flags['prefer-sdk']);
   const allowWebFallback = Boolean(flags['allow-web-fallback']);
   const defaultContentType = String(flags['content-type'] || '1004');
@@ -927,7 +975,7 @@ async function cmdDownload(positional, flags) {
   if (!eps.length) throw new Error(`No episodes returned for series_id=${seriesId}`);
 
   const wanted = parseEpisodeSpec(flags.episodes || 'all', eps.length);
-  console.log(`[hg_tool] Plan: download ${wanted.length}/${eps.length} episodes -> ${outDir} (quality=${quality}, delay=${delayMs}ms)`);
+  console.log(`[hg_tool] Plan: download ${wanted.length}/${eps.length} episodes -> ${outDir} (quality=${quality}, delay=${delayMs}ms, retries=${retries})`);
 
   let downloaded = 0;
   let skipped = 0;
@@ -956,94 +1004,108 @@ async function cmdDownload(positional, flags) {
           .map(item => String(item?.vid || item?.video_id || item?.id || ''))
           .filter(Boolean);
 
-        let play = null;
-        let primaryErr = null;
+        const dlInfo = await downloadEpisodeWithRetry(async () => {
+          let play = null;
+          let primaryErr = null;
 
-        if (preferSdk && sdkClient.isSupported()) {
-          try {
-            play = await sdkClient.resolve(vid, { quality, contentType, batchVids: lookaheadVids });
-          } catch (_) {
-            play = null;
-          }
-        }
-
-        // Upstream v8.2 unified priority: Official App entry first -> SDK fallback -> optional web fallback.
-        if (!play) {
-          try {
-            play = await fetchAppPlayUrl(vid, { quality, allowLowerQuality: true, contentType });
-          } catch (err) {
-            primaryErr = err;
-          }
-        }
-
-        if (!play && !preferSdk && sdkClient.isSupported()) {
-          try {
-            play = await sdkClient.resolve(vid, { quality, contentType, batchVids: lookaheadVids });
-          } catch (_) {
-            play = null;
-          }
-        }
-
-        if (!play && allowWebFallback && typeof fetchPublicFallbackPlayUrl === 'function') {
-          try {
-            play = await fetchPublicFallbackPlayUrl(vid);
-          } catch (_) {
-            play = null;
-          }
-        }
-
-        if (!play) {
-          throw primaryErr || new Error('No playable stream URL returned by upstream official or SDK paths');
-        }
-
-        const url = play.url || play.mainUrl || play.variants?.[0]?.url;
-        if (!url) throw new Error('No playable stream URL in response');
-
-        const spade = play.spadeA || play.spade_a || play.keyMaterial || play.variants?.[0]?.spadeA;
-        let keyHex = play.contentKey || play.keyHex || play.key || '';
-        if (!keyHex && spade) {
-          const keyBuf = deriveKey(spade);
-          if (keyBuf) keyHex = Buffer.isBuffer(keyBuf) ? keyBuf.toString('hex') : String(keyBuf);
-        }
-
-        const reqHeaders = {};
-        if (play.userAgent || UA) reqHeaders['User-Agent'] = play.userAgent || UA;
-        if (play.referer) reqHeaders.Referer = play.referer;
-
-        const resp = await fetch(url, { headers: reqHeaders, signal: AbortSignal.timeout(30000) });
-        if (!resp.ok) throw new Error(`CDN HTTP ${resp.status}`);
-        const buf = Buffer.from(await resp.arrayBuffer());
-        const tmpRaw = `${outFile}.raw.tmp`;
-        const tmpOut = `${outFile}.dec.tmp.mp4`;
-        try {
-          fs.writeFileSync(tmpRaw, buf);
-
-          if (keyHex) {
-            execFileSync(FFMPEG, [
-              '-y', '-loglevel', 'error',
-              '-decryption_key', keyHex,
-              '-i', tmpRaw,
-              '-c', 'copy',
-              tmpOut,
-            ]);
-            fs.renameSync(tmpOut, outFile);
-          } else {
-            fs.renameSync(tmpRaw, outFile);
-          }
-        } finally {
-          for (const tmp of [tmpRaw, tmpOut]) {
-            if (fs.existsSync(tmp)) {
-              try { fs.unlinkSync(tmp); } catch {}
+          if (preferSdk && sdkClient.isSupported()) {
+            try {
+              play = await sdkClient.resolve(vid, { quality, contentType, batchVids: lookaheadVids });
+            } catch (_) {
+              play = null;
             }
           }
-        }
 
-        const dur = probeDuration(outFile);
-        if (dur <= 1) throw new Error('ffprobe validation failed after decrypt');
+          // Upstream v8.2 unified priority: Official App entry first -> SDK fallback -> optional web fallback.
+          if (!play) {
+            try {
+              play = await fetchAppPlayUrl(vid, { quality, allowLowerQuality: true, contentType });
+            } catch (err) {
+              primaryErr = err;
+            }
+          }
+
+          if (!play && !preferSdk && sdkClient.isSupported()) {
+            try {
+              play = await sdkClient.resolve(vid, { quality, contentType, batchVids: lookaheadVids });
+            } catch (_) {
+              play = null;
+            }
+          }
+
+          if (!play && allowWebFallback && typeof fetchPublicFallbackPlayUrl === 'function') {
+            try {
+              play = await fetchPublicFallbackPlayUrl(vid);
+            } catch (_) {
+              play = null;
+            }
+          }
+
+          if (!play) {
+            throw primaryErr || new Error('No playable stream URL returned by upstream official or SDK paths');
+          }
+
+          const url = play.url || play.mainUrl || play.variants?.[0]?.url;
+          if (!url) throw new Error('No playable stream URL in response');
+
+          const spade = play.spadeA || play.spade_a || play.keyMaterial || play.variants?.[0]?.spadeA;
+          let keyHex = play.contentKey || play.keyHex || play.key || '';
+          if (!keyHex && spade) {
+            const keyBuf = deriveKey(spade);
+            if (keyBuf) keyHex = Buffer.isBuffer(keyBuf) ? keyBuf.toString('hex') : String(keyBuf);
+          }
+
+          const reqHeaders = {};
+          if (play.userAgent || UA) reqHeaders['User-Agent'] = play.userAgent || UA;
+          if (play.referer) reqHeaders.Referer = play.referer;
+
+          const resp = await fetch(url, { headers: reqHeaders, signal: AbortSignal.timeout(30000) });
+          if (!resp.ok) throw new Error(`CDN HTTP ${resp.status}`);
+          const buf = Buffer.from(await resp.arrayBuffer());
+          const tmpRaw = `${outFile}.raw.tmp`;
+          const tmpOut = `${outFile}.dec.tmp.mp4`;
+          try {
+            fs.writeFileSync(tmpRaw, buf);
+
+            if (keyHex) {
+              execFileSync(FFMPEG, [
+                '-y', '-loglevel', 'error',
+                '-decryption_key', keyHex,
+                '-i', tmpRaw,
+                '-c', 'copy',
+                tmpOut,
+              ]);
+              fs.renameSync(tmpOut, outFile);
+            } else {
+              fs.renameSync(tmpRaw, outFile);
+            }
+          } finally {
+            for (const tmp of [tmpRaw, tmpOut]) {
+              if (fs.existsSync(tmp)) {
+                try { fs.unlinkSync(tmp); } catch {}
+              }
+            }
+          }
+
+          const dur = probeDuration(outFile);
+          if (dur <= 1) throw new Error('ffprobe validation failed after decrypt');
+          return { dur, play };
+        }, {
+          maxAttempts: retries,
+          baseBackoffMs: retryBackoffMs,
+          onRetry: (attempt, err, backoffMs) => {
+            console.warn(`[${i + 1}/${wanted.length}] RETRY ${attempt}/${retries} ep_${String(epNum).padStart(3, '0')} after transient error (${err.message}); waiting ${backoffMs}ms...`);
+            sdkClient.invalidate(vid, contentType);
+            if (fs.existsSync(outFile)) {
+              try { fs.unlinkSync(outFile); } catch {}
+            }
+          },
+        });
+
         const mb = (fs.statSync(outFile).size / 1024 / 1024).toFixed(2);
         const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
-        const provider = play.sourceProvider || play.source || 'app';
-        console.log(`[${i + 1}/${wanted.length}] OK ep_${String(epNum).padStart(3, '0')}.mp4 | ${mb} MB | ${dur.toFixed(1)}s | ${play.quality || quality} (${provider}) | ${elapsed}s`);
+        const provider = dlInfo.play.sourceProvider || dlInfo.play.source || 'app';
+        console.log(`[${i + 1}/${wanted.length}] OK ep_${String(epNum).padStart(3, '0')}.mp4 | ${mb} MB | ${dlInfo.dur.toFixed(1)}s | ${dlInfo.play.quality || quality} (${provider}) | ${elapsed}s`);
         downloaded++;
       } catch (err) {
         console.error(`[${i + 1}/${wanted.length}] FAIL ep_${String(epNum).padStart(3, '0')} (vid=${vid}): ${err.message}`);
@@ -1115,6 +1177,7 @@ Commands:
   episodes       <series_id> [--json]
   download       <series_id> --out <dir> [--episodes 1-10|all] [--quality 1080p|720p|auto]
                  [--content-type 1004|1001] [--prefer-sdk] [--allow-web-fallback] [--delay-ms 1500]
+                 [--retries 3] [--retry-backoff-ms 1500]
   fetch-covers   --input <catalog.json> --out <covers_dir>
 `);
 }
@@ -1140,7 +1203,17 @@ async function main() {
   }
 }
 
-main().catch(err => {
-  console.error(`[hg_tool] ERROR: ${err.message}`);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch(err => {
+    console.error(`[hg_tool] ERROR: ${err.message}`);
+    process.exit(1);
+  });
+} else {
+  module.exports = {
+    isTransientDownloadError,
+    downloadEpisodeWithRetry,
+    UpstreamSdkClient,
+    parseArgs,
+    parseEpisodeSpec,
+  };
+}

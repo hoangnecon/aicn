@@ -1,4 +1,4 @@
-# Folder, Naming & Markdown Contract (`v3.0.0`)
+# Folder, Naming & Markdown Contract (`v3.3.0`)
 
 ## 1. Series Naming Rule (Mandatory — Enforced by `aicn.py init-series`)
 
@@ -18,7 +18,10 @@ Pure content SHA-256 stores shared across all series and surviving unit/hub rena
 ```text
 <project_root>/.cache/                    # (fallback: ~/.cache/aicn/)
 ├── content_hash.db                       # SQLite-WAL stat->sha256 index (PRAGMA journal_mode=WAL; busy_timeout=15000)
-├── asr/<stage1_asr_key>.json             # Stage 1 Pass 1 + Pass 2B cache (asr-4.0)
+├── asr/<stage1_asr_key>.json             # Stage 1 hybrid/Whisper cache (asr-4.2; mode=auto|ocr includes ocr-1.0 & diar-1.0)
+├── ocr_hardsub/<ocr_cache_key>.json      # Pure content-SHA-256 hardsub ROI + coalesced OCR spans (ocr-1.0)
+├── waveform/<wf_sig>.{json,npy}          # Cached 50ms voice_mask + merged_bursts (wf-4.2)
+├── models/campplus_zh_en.onnx            # Cached sherpa-onnx CAM++ speaker embedding model (~28 MB)
 ├── stems/<stems_key>/                    # Demucs 48 kHz PCM_16 vocals.wav & accomp.wav (aicn-audio-1.0)
 ├── tts_sent/<tts_sent_key>.wav           # Raw VieNeu-TTS utterance WAVs (PCM_16, vieneu-v3-turbo-48k)
 ├── rb_stretch/<rb_stretch_key>.wav       # Stretched rubberband R3 WAVs (PCM_16, rb3-f-3.0)
@@ -41,7 +44,8 @@ workspace/<series-slug>/
 ├── config/
 │   ├── rights.json                       # License basis & proof (required != "unknown")
 │   ├── series_bible.json                 # Shared character roster, pronoun matrix (xưng hô), glossary, voices, source_language
-│   └── series_config.json                # localization_mode: "voice_dub", genre, title_vi, title_zh
+│   ├── series_config.json                # localization_mode: "voice_dub", target_resolution, target_fps, genre, title_vi, title_zh
+│   └── series_speaker_bank.json          # Cross-unit CAM++ SPK_xx centroids & character_name links (diar-1.0)
 ├── source_inbox/
 │   ├── raw/                              # Raw downloads (ep01.mp4..epNN.mp4), immutable
 │   └── batch_01_ep01_10/ ...             # 10-ep hardlinked input batches (ep01.mp4..ep10.mp4)
@@ -108,7 +112,10 @@ units/<batch>/
 │   └── final_<batch>_vi.mp4              # Hardlink promoted by verify_stage_5.py (hashed by Stage 5 gate)
 ├── frames/
 │   ├── audit/frame_NNNNs.jpg             # Stage 1 visual audit keyframes
-│   └── qa/frame_NNNs.jpg                 # Stage 5 QA keyframes (every frame must be viewed via read_file)
+│   ├── audit/audit_contact_sheet.jpg     # Stage 1 labeled 3x4 visual audit contact sheet (SHA-256 verified)
+│   ├── audit/speaker_portraits.jpg       # CAM++ SPK_xx cleanest portrait reference sheet
+│   ├── qa/frame_NNNs.jpg                 # Stage 5 QA keyframes (zoom in on anomalies)
+│   └── qa/qa_contact_sheet.jpg           # Stage 5 labeled 3x4 QA contact sheet (SHA-256 verified)
 ├── scripts/                              # Unit-local helper code only (no .json/.srt files)
 ├── .cicd/
 │   └── stage_0_gate.json .. stage_5_gate.json # Relocation-safe signed 100/100 tokens (`schema_version: "3.0"`)

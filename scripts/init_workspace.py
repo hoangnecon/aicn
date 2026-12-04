@@ -73,6 +73,8 @@ def ingest_and_build_episodes_manifest(
     video_arg: str = "",
     episodes_dir_arg: str = "",
     episodes_list_arg: list = None,
+    target_resolution: tuple[int, int] | None = None,
+    target_fps: float | None = None,
 ) -> tuple:
     """
     Ingests single video or multiple episodes into `source/`, concatenates into `source/master_source.mp4`
@@ -144,11 +146,17 @@ def ingest_and_build_episodes_manifest(
                 rel_p = os.path.relpath(ep_p, source_dir).replace("\\", "/")
                 f.write(f"file '{rel_p}'\n")
         need_norm = not uniform
-        if uniform:
+        if target_resolution is not None and any((sp[0], sp[1]) != (int(target_resolution[0]), int(target_resolution[1])) for sp in specs):
+            need_norm = True
+        if target_fps is not None and float(target_fps) > 1.0 and any(abs(sp[6] - float(target_fps)) > 0.05 for sp in specs):
+            need_norm = True
+        if uniform and not need_norm:
             print(f"[INIT] Concatenating {len(canonical_eps)} uniform episodes -> {master_dst}", flush=True)
             subprocess.run(
                 [ap.find_tool("ffmpeg") if ap else "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_txt,
-                 "-avoid_negative_ts", "make_zero", "-c", "copy", master_dst],
+                 "-avoid_negative_ts", "make_zero", "-c:v", "copy",
+                 "-af", "aresample=async=1:first_pts=0", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                 master_dst],
                 check=True,
             )
             m_info = probe_video(master_dst)
@@ -164,10 +172,13 @@ def ingest_and_build_episodes_manifest(
                 need_norm = True
         if need_norm:
             wh_list = [(sp[0], sp[1]) for sp in specs]
-            w0, h0 = max(set(wh_list), key=wh_list.count)
+            if target_resolution is not None:
+                w0, h0 = int(target_resolution[0]), int(target_resolution[1])
+            else:
+                w0, h0 = max(set(wh_list), key=wh_list.count)
             fps_list = [sp[6] for sp in specs if sp[6] > 1.0]
-            target_fps = max(set(fps_list), key=fps_list.count) if fps_list else 30.0
-            fps_str = str(int(round(target_fps))) if abs(target_fps - round(target_fps)) < 1e-2 else f"{target_fps:.3f}"
+            eff_fps = float(target_fps) if (target_fps is not None and float(target_fps) > 1.0) else (max(set(fps_list), key=fps_list.count) if fps_list else 30.0)
+            fps_str = str(int(round(eff_fps))) if abs(eff_fps - round(eff_fps)) < 1e-2 else f"{eff_fps:.3f}"
             print(f"[INIT] Normalizing & concatenating {len(canonical_eps)} mixed-spec episodes ({w0}x{h0}@{fps_str}fps) -> {master_dst}", flush=True)
             norm_eps = []
             vcodec_args = ap.vendor_h264_encode_args("5500k") if ap else ["-c:v", "h264_videotoolbox", "-b:v", "5500k", "-pix_fmt", "yuv420p"]
@@ -190,7 +201,9 @@ def ingest_and_build_episodes_manifest(
                     f.write(f"file '{os.path.basename(np_path)}'\n")
             subprocess.run(
                 [ap.find_tool("ffmpeg") if ap else "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_txt,
-                 "-avoid_negative_ts", "make_zero", "-c", "copy", master_dst],
+                 "-avoid_negative_ts", "make_zero", "-c:v", "copy",
+                 "-af", "aresample=async=1:first_pts=0", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                 master_dst],
                 check=True,
             )
             for np_path in norm_eps:
@@ -198,6 +211,38 @@ def ingest_and_build_episodes_manifest(
                     os.remove(np_path)
     elif len(canonical_eps) == 1 and not os.path.exists(master_dst):
         link_or_copy(canonical_eps[0], master_dst)
+
+    if len(canonical_eps) < 2 and os.path.exists(master_dst) and (target_resolution is not None or (target_fps is not None and float(target_fps) > 1.0)):
+        m_info = probe_video(master_dst)
+        m_vs = next((s for s in m_info.get("streams", []) if s.get("codec_type") == "video"), {})
+        mw = int(m_vs.get("width", 1920))
+        mh = int(m_vs.get("height", 1080))
+        mfps = parse_fps(m_vs.get("r_frame_rate", "30/1"))
+        diff_res = bool(target_resolution is not None and (mw, mh) != (int(target_resolution[0]), int(target_resolution[1])))
+        diff_fps = bool(target_fps is not None and float(target_fps) > 1.0 and mfps > 0 and abs(mfps - float(target_fps)) > 0.05)
+        if diff_res or diff_fps:
+            w0, h0 = (int(target_resolution[0]), int(target_resolution[1])) if target_resolution is not None else (mw, mh)
+            vf_parts = [f"scale={w0}:{h0}:force_original_aspect_ratio=decrease", f"pad={w0}:{h0}:(ow-iw)/2:(oh-ih)/2"]
+            if diff_fps:
+                eff_fps = float(target_fps)
+                fps_str = str(int(round(eff_fps))) if abs(eff_fps - round(eff_fps)) < 1e-2 else f"{eff_fps:.3f}"
+                vf_parts.append(f"fps={fps_str}")
+            norm_tmp = os.path.join(source_dir, ".norm_master.mp4")
+            vcodec_args = ap.vendor_h264_encode_args("5500k") if ap else ["-c:v", "libx264", "-preset", "medium", "-b:v", "5500k", "-pix_fmt", "yuv420p"]
+            print(f"[INIT] Normalizing single-video unit ({mw}x{mh} -> {w0}x{h0}) -> {master_dst}", flush=True)
+            subprocess.run([
+                ap.find_tool("ffmpeg") if ap else "ffmpeg", "-y", "-i", master_dst,
+                "-map", "0:v:0", "-map", "0:a:0?",
+                "-vf", ",".join(vf_parts),
+                "-af", "aresample=async=1:first_pts=0",
+                "-avoid_negative_ts", "make_zero",
+                *vcodec_args,
+                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                norm_tmp,
+            ], check=True)
+            os.replace(norm_tmp, master_dst)
+            if len(canonical_eps) == 1:
+                link_or_copy(master_dst, canonical_eps[0])
 
     if not os.path.exists(master_dst):
         raise FileNotFoundError(f"Could not provision master source video at {master_dst}. Provide --video or --episodes-dir.")
@@ -446,7 +491,8 @@ def provision_series_hub(workspace_root: str, series_slug: str, genre: str, loca
             bible_data = {}
     title_vi = existing_cfg.get("title_vi") or bible_data.get("title_vi") or ""
     title_zh = existing_cfg.get("title_zh") or bible_data.get("title_zh") or ""
-    series_cfg = {
+    series_cfg = dict(existing_cfg)
+    series_cfg.update({
         "schema_version": "3.0",
         "series_slug": series_slug,
         "title_vi": title_vi,
@@ -454,9 +500,7 @@ def provision_series_hub(workspace_root: str, series_slug: str, genre: str, loca
         "genre": genre,
         "localization_mode": "voice_dub",
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    if existing_cfg.get("target_resolution"):
-        series_cfg["target_resolution"] = existing_cfg["target_resolution"]
+    })
     with open(series_cfg_path, "w", encoding="utf-8") as f:
         json.dump(series_cfg, f, ensure_ascii=False, indent=2)
 
@@ -593,6 +637,24 @@ def main():
             unit_slug=slug,
         )
 
+    # Read series-wide target_resolution / target_fps if configured in Series Hub
+    hub_target_res = None
+    hub_target_fps = None
+    if series_hub_dir:
+        scfg_p = os.path.join(series_hub_dir, "config", "series_config.json")
+        if os.path.exists(scfg_p):
+            try:
+                with open(scfg_p, "r", encoding="utf-8") as f:
+                    scfg = json.load(f) or {}
+                tr = scfg.get("target_resolution")
+                if isinstance(tr, (list, tuple)) and len(tr) == 2 and int(tr[0]) > 0 and int(tr[1]) > 0:
+                    hub_target_res = (int(tr[0]), int(tr[1]))
+                tf = scfg.get("target_fps")
+                if tf is not None and float(tf) > 1.0:
+                    hub_target_fps = float(tf)
+            except Exception:
+                pass
+
     # Resolve source video and build episodes manifest
     raw_vid = args.video or existing_profile.get("source_video", "")
     if raw_vid and not os.path.isabs(raw_vid):
@@ -604,6 +666,8 @@ def main():
         video_arg=raw_vid,
         episodes_dir_arg=args.episodes_dir,
         episodes_list_arg=args.episodes,
+        target_resolution=hub_target_res,
+        target_fps=hub_target_fps,
     )
 
     # Probe canonical source/master_source.mp4
@@ -615,6 +679,29 @@ def main():
 
     width = int(v_stream.get("width", 1920))
     height = int(v_stream.get("height", 1080))
+
+    # Lock series-wide target_resolution on first unit if not already locked
+    if series_hub_dir and width > 0 and height > 0:
+        scfg_p = os.path.join(series_hub_dir, "config", "series_config.json")
+        try:
+            scfg = {}
+            if os.path.exists(scfg_p):
+                with open(scfg_p, "r", encoding="utf-8") as f:
+                    scfg = json.load(f) or {}
+            tr_cur = scfg.get("target_resolution")
+            has_locked = isinstance(tr_cur, (list, tuple)) and len(tr_cur) == 2 and int(tr_cur[0]) > 0 and int(tr_cur[1]) > 0
+            if not has_locked:
+                scfg["target_resolution"] = [width, height]
+                if ap is not None and hasattr(ap, "atomic_write_json"):
+                    ap.atomic_write_json(scfg_p, scfg)
+                else:
+                    tmp_scfg = f"{scfg_p}.{os.getpid()}.tmp"
+                    with open(tmp_scfg, "w", encoding="utf-8") as f:
+                        json.dump(scfg, f, ensure_ascii=False, indent=2)
+                    os.replace(tmp_scfg, scfg_p)
+                print(f"[INIT] Locked series-wide target_resolution=[{width}, {height}] in series_config.json", flush=True)
+        except Exception as exc:
+            print(f"[INIT] WARNING: failed to lock target_resolution in series_config.json: {exc}", flush=True)
     duration = float(fmt.get("duration", 0.0))
     r_fps = parse_fps(v_stream.get("r_frame_rate", "30/1"))
     avg_fps = parse_fps(v_stream.get("avg_frame_rate", "30/1"))

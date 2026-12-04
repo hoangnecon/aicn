@@ -1,4 +1,4 @@
-# Production Time (`v3.0.0`, Full-Series Release — Full Dubbing + Watermark + Subtitles)
+# Production Time (`v3.3.0`, Full-Series Release — Full Dubbing + Watermark + Subtitles)
 
 > **Release rule:** 1 published video = **1 FULL series** (`deliverables/final_<series>_full_vi.mp4`, e.g. 80–134 episodes ≈ 90–145 min).
 > Working batches (`units/*`, ~10 episodes each) are internal processing slices only.
@@ -16,7 +16,19 @@ Measured bottlenecks on a real 13-unit / 134-episode `1080×1920` production run
 | **Stage 4 Hardware Render** | **154.7s/unit** (`8.75s` on 30s 1080p30 slice due to dual `-framerate 30 -loop 1` CPU `overlay`) | Pre-composited top-band RGBA PNG (`wm_overlay/` cache) + `hwupload_cuda` + `overlay_cuda` (or single static `overlay` fallback), lock-free parallel (`AICN_MAX_RENDER_JOBS=2`) | **`2.87s` / 30s** (`10.5×` RT, **3.05× faster** with `overlay_cuda`); **`3.90s` / 30s** (`7.7×` RT single CPU `overlay` fallback) |
 | **Stage 5 QA Extract** | Sequential under `media.lock` | Hardlink `.staging_render.mp4 → .staging_final.mp4` (`0 B`) + 4-worker parallel extract, lock-free | **~3–4s** per unit |
 
-## 2. Measured Hardware Benchmark Reference Points
+## 2. Measured `v3.3.0` Stage 1 Hybrid & Contact Sheet Benchmarks (Tập 5 `unit_01`)
+
+Measured on real 16.4-min (`986.71s`) Tập 5 `unit_01_ep001_010` (`1920×1080`) on Windows 11 + NVIDIA RTX 2060 (6 GB VRAM) + 24-thread Xeon:
+
+| Stage 1 / QA Step | Legacy (`v3.2.0` Whisper-only) | `v3.3.0` Hybrid OCR + CAM++ + Contact Sheet | Impact |
+|---|---|---|---|
+| **Hardsub OCR (`ocr_hardsub.py`)** | `294.98s` full Whisper Pass 1 | **`62.52s` cold / `0.70s` warm cache** (`hwaccel=cuda` decode `37.05s`, 4w×2t RapidOCR `17.68s`, `471` spans) | **`4.7×` faster** + `100%` homophone accuracy (`麦乳精=2`, `卖乳精=0`) |
+| **Micro-Whisper Gap Fallback** | Full multi-band Pass 2B over entire unit | **`16.62s`** (lazy Whisper load probing only `35` failing/`>=3s` unprobed gaps; `2` recovered + `36` certified non-speech) | Stage 1 Gate **`100.0/100` PASS** (`98.4%` cov, `2.55s` max gap) |
+| **CAM++ Speaker Diarization** | Unclustered (`M1`/`F1` guessed in Stage 2) | **`6.64s`** embedding extraction (`471/471`, `4w×2t`) + **`5.02s`** parallel `speaker_portraits.jpg` (`12` spk / `36` tiles) | Persistent cross-unit `series_speaker_bank.json` (`21` clusters) |
+| **End-to-End Stage 1 (`run_asr_and_scan --mode auto`)** | `~300s+` sequential after Demucs | **`71.24s`** (with pre-warmed OCR run **concurrently** alongside GPU Demucs in `run-series --phase prep`) | Stage 1 prep wall time cut **~4×** |
+| **Visual Audit / QA Reads** | `12` individual `read_file` calls/unit | **`1` `read_file` call** on `3x4` `audit_contact_sheet.jpg` (`1980×992`, `378 KB`) / `qa_contact_sheet.jpg` | **`12×` fewer** agent image reads |
+
+## 3. Measured Hardware Benchmark Reference Points (`v3.0.0–v3.3.0`)
 
 - **VieNeu-TTS v3 Turbo CUDA `infer_batch(16)` (RTX 2060 6 GB):** `4.23s` for 16 sentences (`RTF 0.127`, `3.78 sent/s`, peak VRAM `498 MB`).
 - **Stage 3 Single-STFT DSP Mix (10-min `600s` 48 kHz stereo benchmark):** **`11.56s`** wall time (**9.8× faster** than `113.8s` in `v2.7.0`, `dub_snr_speech_db_median = 17.4 dB`, `p10 = 16.48 dB`, `orig_vocal_atten_db_median_during_dub = -15.36 dB`, `min = -24.0 dB`).
@@ -27,7 +39,7 @@ Measured bottlenecks on a real 13-unit / 134-episode `1080×1920` production run
   - `h264_high` (`5000k` ABR, legacy): `37.40 MB / 60s` (`≈ 3.65 GB / 100 min`, SSIM `0.991`).
   - No watermark (`-c:v copy -sn`): stream-copy completes in seconds (preserves source bitrate).
 
-## 3. Incremental Edits After Release (Per Affected Batch + ~3s `merge-series`)
+## 4. Incremental Edits After Release (Per Affected Batch + ~3s `merge-series`)
 
 | Change | Typical Time | Work Performed |
 |---|---|---|

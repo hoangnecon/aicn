@@ -146,7 +146,7 @@ def run(cmd, **kw):
 
 
 def load(p, ch=2, sr=SR):
-    raw = run([ap.find_tool("ffmpeg"), "-v", "error", "-i", p, "-f", "f32le", "-ar", str(sr), "-ac", str(ch), "pipe:1"]).stdout
+    raw = run([ap.find_tool("ffmpeg"), "-v", "error", "-i", p, "-af", "aresample=async=1:first_pts=0", "-f", "f32le", "-ar", str(sr), "-ac", str(ch), "pipe:1"]).stdout
     return np.frombuffer(raw, np.float32).reshape(-1, ch).copy()
 
 
@@ -370,12 +370,24 @@ def _atomic_replace(tmp, dst):
 
 
 def _write_wav16(path, arr, sr=SR, inplace=False):
-    """Write compact lossless 16-bit PCM WAV atomically (multi-threaded Torch int16 quantize on >=10s float32)."""
+    """Write compact lossless 16-bit PCM WAV atomically (multi-threaded Torch int16 quantize or streaming blocks)."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = _tmp_path(path, "part.wav")
     a = np.ascontiguousarray(arr, dtype=np.float32) if not (isinstance(arr, np.ndarray) and arr.dtype == np.float32 and arr.flags["C_CONTIGUOUS"]) else arr
     try:
-        if torch is not None and len(a) >= SR * 10:
+        if len(a) >= sr * 120:
+            ch = int(a.shape[1]) if a.ndim == 2 else 1
+            blk = sr * 30
+            with sf.SoundFile(tmp, mode="w", samplerate=sr, channels=ch, subtype="PCM_16") as wf:
+                for s in range(0, len(a), blk):
+                    sub = a[s : s + blk]
+                    if torch is not None:
+                        mt = torch.from_numpy(sub if inplace else sub.copy())
+                        mt.clamp_(-1.0, 0.999969).mul_(32767.0)
+                        wf.write(mt.round_().to(torch.int16).numpy())
+                    else:
+                        wf.write(np.clip(sub, -1.0, 0.999969, out=sub if inplace else None))
+        elif torch is not None and len(a) >= SR * 10:
             mt = torch.from_numpy(a)
             if not inplace:
                 mt = mt.clamp(-1.0, 0.999969).mul_(32767.0)
@@ -425,24 +437,116 @@ def _audio_state_save(ws, st):
 
 
 # ---------------------------------------------------------------- separate
-def _separate_with_separator(sep, src, sr=SR):
+def _resample_float32(arr_44k, sr):
+    """Exact polyphase resampling 44100 -> sr in <=60s blocks to avoid huge contiguous MKL/NumPy allocs."""
+    import math
+    if sr == 44100 or len(arr_44k) == 0:
+        return arr_44k.astype(np.float32, copy=False)
+    g = math.gcd(44100, sr)
+    up, down = sr // g, 44100 // g
+    n_in = len(arr_44k)
+    expected_out = (n_in * up + down - 1) // down
+    # 60s block = multiple of down (=147 for 48k) -> exact integer block stride, <25 MB scratch
+    blk = down * max(1, (44100 * 60) // down)
+    if n_in <= blk:
+        return resample_poly(arr_44k, up, down, axis=0).astype(np.float32, copy=False)
+    out = np.empty((expected_out, arr_44k.shape[1]), dtype=np.float32)
+    pad = down * 4
+    w_pos = 0
+    for s in range(0, n_in, blk):
+        e = min(n_in, s + blk)
+        lo = max(0, s - pad)
+        hi = min(n_in, e + pad)
+        piece = resample_poly(arr_44k[lo:hi], up, down, axis=0)
+        drop_l = ((s - lo) * up) // down
+        take_n = min(expected_out - w_pos, ((e - s) * up + (down - 1 if e == n_in else 0)) // down)
+        out[w_pos : w_pos + take_n] = piece[drop_l : drop_l + take_n]
+        w_pos += take_n
+    return out[:w_pos]
+
+
+def _separate_chunk_44k(sep, chunk_44k, dev):
+    import gc
     import torch
-    import torchaudio.functional as TAF
+
+    wav_t = torch.from_numpy(chunk_44k.T.copy())
+    with torch.no_grad():
+        _, stems = sep.separate_tensor(wav_t, 44100)
+    del wav_t
+    voc_44 = stems.pop("vocals").cpu().numpy().T.astype(np.float32, copy=False)
+    acc_44 = None
+    for k in list(stems.keys()):
+        part = stems.pop(k).cpu().numpy().T.astype(np.float32, copy=False)
+        if acc_44 is None:
+            acc_44 = part.copy()
+        else:
+            acc_44 += part
+        del part
+    del stems
+    if dev == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    gc.collect()
+    return voc_44, acc_44
+
+
+def _separate_with_separator(sep, src, sr=SR):
+    import gc
 
     wav_44k = load(src, ch=2, sr=44100)
-    wav_t = torch.from_numpy(wav_44k.T.copy())
-    _, stems = sep.separate_tensor(wav_t, 44100)
-    voc_t = stems["vocals"]
-    acc_t = sum(v for k, v in stems.items() if k != "vocals")
-    voc_48 = TAF.resample(voc_t, 44100, sr).cpu().numpy().T.astype(np.float32)
-    acc_48 = TAF.resample(acc_t, 44100, sr).cpu().numpy().T.astype(np.float32)
-    return voc_48, acc_48
+    n_tot = len(wav_44k)
+    dev = str(getattr(sep, "device", "cpu"))
+    max_chunk = 44100 * 240  # 4-min bounded working set (~450 MB peak vs >2 GB on 16-min audio)
+    if n_tot <= max_chunk:
+        voc_44, acc_44 = _separate_chunk_44k(sep, wav_44k, dev)
+        del wav_44k
+        gc.collect()
+        voc_sr = _resample_float32(voc_44, sr)
+        del voc_44
+        acc_sr = _resample_float32(acc_44, sr)
+        del acc_44
+        return voc_sr, acc_sr
+
+    ov = 44100 * 4
+    voc_full = np.zeros((n_tot, 2), dtype=np.float32)
+    acc_full = np.zeros((n_tot, 2), dtype=np.float32)
+    win = np.linspace(0.0, 1.0, ov, dtype=np.float32)[:, None]
+    pos = 0
+    while pos < n_tot:
+        end = min(n_tot, pos + max_chunk)
+        lo = max(0, pos - ov)
+        hi = min(n_tot, end + ov)
+        v_p, a_p = _separate_chunk_44k(sep, wav_44k[lo:hi], dev)
+        head = pos - lo
+        core_len = end - pos
+        if pos == 0:
+            voc_full[pos:end] = v_p[head : head + core_len]
+            acc_full[pos:end] = a_p[head : head + core_len]
+        else:
+            # Blend smoothly across the first `ov` samples of [pos..end]
+            b_len = min(ov, core_len)
+            w = win[:b_len]
+            voc_full[pos : pos + b_len] = voc_full[pos : pos + b_len] * (1.0 - w) + v_p[head : head + b_len] * w
+            acc_full[pos : pos + b_len] = acc_full[pos : pos + b_len] * (1.0 - w) + a_p[head : head + b_len] * w
+            if core_len > b_len:
+                voc_full[pos + b_len : end] = v_p[head + b_len : head + core_len]
+                acc_full[pos + b_len : end] = a_p[head + b_len : head + core_len]
+        del v_p, a_p
+        pos = end
+    del wav_44k
+    gc.collect()
+    voc_sr = _resample_float32(voc_full, sr)
+    del voc_full
+    gc.collect()
+    acc_sr = _resample_float32(acc_full, sr)
+    del acc_full
+    gc.collect()
+    return voc_sr, acc_sr
 
 
 def _separate_with_mlx(src, model_name):
     with tempfile.TemporaryDirectory() as tmp:
         wav = os.path.join(tmp, "source.wav")
-        run([ap.find_tool("ffmpeg"), "-v", "error", "-y", "-i", src, "-vn", "-ac", "2", "-ar", "44100", wav])
+        run([ap.find_tool("ffmpeg"), "-v", "error", "-y", "-i", src, "-vn", "-af", "aresample=async=1:first_pts=0", "-ac", "2", "-ar", "44100", wav])
         run([ap.find_tool("uvx"), "--from", "demucs-mlx", "demucs-mlx", "-n", model_name, "-o", tmp, wav])
         sd = os.path.join(tmp, model_name, "source")
         if not os.path.isdir(sd):
@@ -530,8 +634,10 @@ def batch_separate(units, force=False, fh=None):
                         t0 = time.time()
                         voc, acc = _separate_with_separator(sep, src, SR)
                         os.makedirs(g_dir, exist_ok=True)
-                        _write_wav16(g_voc, voc, SR)
-                        _write_wav16(g_acc, acc, SR)
+                        _write_wav16(g_voc, voc, SR, inplace=True)
+                        del voc
+                        _write_wav16(g_acc, acc, SR, inplace=True)
+                        del acc
                         _link_or_copy(g_voc, u_voc)
                         _link_or_copy(g_acc, u_acc)
                         _jdump(meta_p, {"key": s_key, "src_sha": src_sha, "model": model_name, "backend": bk["engine"], "seconds": round(time.time() - t0, 1)})
@@ -1749,6 +1855,23 @@ def apply_gain(x, g, idx):
     return mix_stems_chunked([(x, g)], band_of_bin, len(x), idx=idx)
 
 
+def compute_safe_dub_gain_db(lv: float, lt_mono: float, c: dict) -> tuple[float, float, bool]:
+    """Compute (lv_eff, dub_gain_db, clamped) so hot vocals never pull non-dub original audio below -6 dB."""
+    target_lufs = float(c.get("target_lufs", -14.0))
+    dub_over = float(c.get("dub_over_vocal_lu", 1.5))
+    orig_min_db = float(GATE.get("orig_presence_min_db", -6.0))
+    max_lv_eff = target_lufs + 1.5
+    max_dub_target = target_lufs + max(1.0, abs(orig_min_db) - 3.0)
+    raw_lv_eff = -20.0 if lv <= -60.0 else max(float(lv), -30.0)
+    lv_eff = min(raw_lv_eff, max_lv_eff)
+    raw_target = raw_lv_eff + dub_over
+    eff_target = min(lv_eff + dub_over, max_dub_target)
+    clamped = eff_target < (raw_target - 1e-6)
+    lt_stereo = (float(lt_mono) + 3.0103) if float(lt_mono) > -65.0 else -20.0
+    gain = float(np.clip(eff_target - lt_stereo, -12.0, 12.0))
+    return lv_eff, gain, clamped
+
+
 def cmd_mix(ws, c, fh=None):
     _assert_voice_dub(ws)
     sd = os.path.join(ws, "media", "stems")
@@ -1815,11 +1938,9 @@ def cmd_mix(ws, c, fh=None):
         flt = ex.submit(lufs, T[:, None])
         lv = flv.result()
         lt_mono = flt.result()
-        # T is added dual-mono to both stereo channels (mix += T[:, None]), which is +3.0103 LU louder than 1-ch mono;
-        # guard quiet/whisper vocals (lv <= -60 LUFS) and clamp gain to [-12, +12] dB so dub never mutes or overdrives.
-        lv_eff = -20.0 if lv <= -60.0 else max(lv, -30.0)
-        lt_stereo = (lt_mono + 3.0103) if lt_mono > -65.0 else -20.0
-        gain = float(np.clip(lv_eff + float(c["dub_over_vocal_lu"]) - lt_stereo, -12.0, 12.0))
+        # T is added dual-mono to both stereo channels (+3.0103 LU over 1-ch mono);
+        # auto-clamp loud vocals / dub target so -14 LUFS mastering preserves non-dub original_present >= -6.0 dB.
+        lv_eff, gain, dub_clamped = compute_safe_dub_gain_db(lv, lt_mono, c)
     T = _soft_limit(T * np.float32(10.0 ** (gain / 20.0)), knee=0.82, ceil=0.92)
 
     idx, band_of_bin = _band_indices()
@@ -1898,6 +2019,8 @@ def cmd_mix(ws, c, fh=None):
     stats = {
         "dub_gain_db": round(gain, 2),
         "orig_vocal_lufs": round(lv, 2),
+        "orig_vocal_lufs_eff": round(lv_eff, 2),
+        "dub_gain_clamped": bool(dub_clamped),
         "dub_active_share": round(float(on.mean()), 3),
         "dub_snr_speech_db_median": round(float(np.median(snr)), 2),
         "dub_snr_speech_db_p10": round(float(np.percentile(snr, 10)), 2),

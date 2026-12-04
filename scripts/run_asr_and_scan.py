@@ -14,6 +14,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import math
 import os
 import sys
 import time
@@ -32,13 +33,16 @@ except ImportError:
 from analyze_voice_waveform import (
     _bandpass_in_ram,
     _fast_file_sig,
+    _local_rms_norm,
     build_multiband_audio_streams,
     cjk_alnum_chars,
     cjk_chars,
+    compute_voice_mask_and_bursts,
     decode_audio_16k,
     detect_uncovered_multiband_gaps,
     enforce_monotonic_segments,
     is_boundary_duplicate_pair,
+    snap_and_split_segments,
 )
 
 
@@ -62,11 +66,28 @@ def _atomic_write_json(path: str, obj) -> None:
     os.replace(tmp, path)
 
 
-def _stage1_asr_key(vid_sha: str, voc_sha: str, model_size: str, source_lang: str) -> str:
+def _stage1_asr_key(
+    vid_sha: str,
+    voc_sha: str,
+    model_size: str,
+    source_lang: str,
+    mode: str | None = None,
+) -> str:
     if ap is not None and hasattr(ap, "stage1_asr_key"):
-        return ap.stage1_asr_key(vid_sha, voc_sha, model_size, source_lang, ASR_PIPELINE_VERSION)
+        return ap.stage1_asr_key(vid_sha, voc_sha, model_size, source_lang, ASR_PIPELINE_VERSION, mode=mode)
+    payload_dict = {
+        "v": ASR_PIPELINE_VERSION,
+        "src": vid_sha,
+        "voc": voc_sha,
+        "model": model_size,
+        "lang": source_lang,
+    }
+    if mode in ("auto", "ocr"):
+        payload_dict["mode"] = mode
+        payload_dict["ocr_v"] = getattr(ap, "OCR_PIPELINE_VERSION", "ocr-1.0")
+        payload_dict["diar_v"] = getattr(ap, "DIAR_PIPELINE_VERSION", "diar-1.0")
     payload = json.dumps(
-        {"v": ASR_PIPELINE_VERSION, "src": vid_sha, "voc": voc_sha, "model": model_size, "lang": source_lang},
+        payload_dict,
         sort_keys=True,
         ensure_ascii=False,
         separators=(",", ":"),
@@ -127,7 +148,7 @@ class _MlxWhisper:
     def transcribe(
         self, audio, language="zh", word_timestamps=False, beam_size=None, vad_filter=None,
         vad_parameters=None, condition_on_previous_text=False, temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
-        initial_prompt=None,
+        initial_prompt=None, no_speech_threshold=None,
     ):
         import mlx_whisper
         prompt = initial_prompt if initial_prompt is not None else (
@@ -1220,6 +1241,284 @@ def run_multiband_pass2b_recovery(
     return results, report
 
 
+def _compute_unit_voice_mask_and_bursts(
+    voc_audio: np.ndarray,
+    raw_audio: np.ndarray,
+    sr: int = 16000,
+) -> tuple[np.ndarray, list[dict]]:
+    raw_tel = _bandpass_in_ram(raw_audio, 300.0, 3400.0, sr=sr)
+    tel = _local_rms_norm(_bandpass_in_ram(raw_audio, 280.0, 3600.0, sr=sr), sr=sr, floor=0.030)
+    return compute_voice_mask_and_bursts(voc_audio, tel, raw_tel_arr=raw_tel, raw_arr=raw_audio, sr=sr)
+
+
+def vocal_gate_ocr_spans(
+    ocr_spans: list[dict],
+    voice_mask: np.ndarray,
+    voc_audio: np.ndarray,
+    sr: int = 16000,
+) -> tuple[list[dict], list[dict]]:
+    """Filter out silent OCR title/caption overlays using acoustic voice_mask + vocal RMS."""
+    n_hops = len(voice_mask)
+    kept: list[dict] = []
+    dropped_silent: list[dict] = []
+    for s in ocr_spans:
+        st, et = float(s["start"]), float(s["end"])
+        a0 = max(0, int((st - 0.25) / 0.05))
+        a1 = min(n_hops - 1, int((et + 0.25) / 0.05))
+        vhops = int(voice_mask[a0:a1 + 1].sum()) if (n_hops > 0 and a1 >= a0) else 0
+        i0 = max(0, int(max(0.0, st - 0.15) * sr))
+        i1 = min(len(voc_audio), int((et + 0.15) * sr))
+        rms = float(np.sqrt(np.mean(voc_audio[i0:i1] ** 2) + 1e-12)) if i1 > i0 else 0.0
+        if vhops >= 2 or rms >= 0.018:
+            kept.append({
+                "id": s.get("id", len(kept) + 1),
+                "start": st,
+                "end": et,
+                "text": s["text"],
+                "ocr_score": s.get("score"),
+                "source": "ocr_hardsub",
+            })
+        else:
+            dropped_silent.append({**s, "vhops": vhops, "rms": round(rms, 4)})
+    return kept, dropped_silent
+
+
+def find_hybrid_micro_whisper_gaps(
+    segs: list[dict],
+    voice_mask: np.ndarray,
+    merged_bursts: list[dict],
+    min_gap_s: float = 0.40,
+    unprobed_run_min_s: float = 3.0,
+    max_window_s: float = 10.0,
+) -> list[tuple[float, float]]:
+    """Find failing burst sub-gaps AND any contiguous unprobed vocal run >= unprobed_run_min_s."""
+    n_hops = len(voice_mask)
+    if n_hops <= 0:
+        return []
+
+    covered = np.zeros(n_hops, dtype=bool)
+    for s in segs or []:
+        i0 = max(0, int(round(float(s["start"]) / 0.05)))
+        i1 = min(n_hops, int(round(float(s["end"]) / 0.05)))
+        if i1 > i0:
+            covered[i0:i1] = True
+
+    target_mask = np.zeros(n_hops, dtype=bool)
+    for b in merged_bursts or []:
+        bst, bet = float(b["start"]), float(b["end"])
+        bdur = bet - bst
+        bi0 = max(0, int(round(bst / 0.05)))
+        bi1 = min(n_hops, int(round(bet / 0.05)))
+        if bi1 <= bi0:
+            continue
+        v_hops = int(voice_mask[bi0:bi1].sum())
+        v_cov = int((voice_mask[bi0:bi1] & covered[bi0:bi1]).sum())
+        v_cov_ratio = (v_cov / v_hops) if v_hops > 0 else 0.0
+        ov = sum(max(0.0, min(bet, float(s["end"])) - max(bst, float(s["start"]))) for s in (segs or []))
+        ov_ratio = ov / max(0.2, bdur)
+        peak_voc = float(b.get("peak_voc_rms", 0.0))
+
+        if peak_voc >= 0.035:
+            ok = (
+                (ov_ratio >= 0.40)
+                or (v_hops >= 4 and v_cov_ratio >= 0.65)
+                or (v_hops < 4 and ov_ratio >= 0.25)
+            )
+            if not ok:
+                target_mask[bi0:bi1] |= (voice_mask[bi0:bi1] & (~covered[bi0:bi1]))
+        elif b.get("kind") in ("whisper", "phone_call"):
+            if bdur < 1.0 and peak_voc < 0.025:
+                continue
+            if ov_ratio < 0.35:
+                target_mask[bi0:bi1] |= (~covered[bi0:bi1])
+
+    # Include ANY contiguous unprobed vocal run >= unprobed_run_min_s (bridging <= 0.40s / < 8 hops)
+    unprobed = voice_mask & (~covered)
+    run_start = None
+    last_on = None
+    gap_tol = 0
+    for k in range(n_hops):
+        if unprobed[k]:
+            if run_start is None:
+                run_start = k
+            last_on = k
+            gap_tol = 0
+        elif run_start is not None and (not covered[k]) and gap_tol < 8:
+            gap_tol += 1
+        else:
+            if run_start is not None and last_on is not None:
+                if (last_on - run_start + 1) * 0.05 >= float(unprobed_run_min_s):
+                    target_mask[run_start:last_on + 1] |= unprobed[run_start:last_on + 1]
+            run_start = None
+            last_on = None
+            gap_tol = 0
+    if run_start is not None and last_on is not None:
+        if (last_on - run_start + 1) * 0.05 >= float(unprobed_run_min_s):
+            target_mask[run_start:last_on + 1] |= unprobed[run_start:last_on + 1]
+
+    min_hops = max(1, int(round(float(min_gap_s) / 0.05)))
+    bridge_hops = int(round(0.40 / 0.05))
+    raw_gaps: list[tuple[float, float]] = []
+    cur_s = None
+    last_on = None
+    for k in range(n_hops):
+        if target_mask[k]:
+            if cur_s is None:
+                cur_s = k
+            last_on = k
+        elif cur_s is not None and (k - last_on) > bridge_hops:
+            if (last_on - cur_s + 1) >= min_hops:
+                raw_gaps.append((round(cur_s * 0.05, 2), round((last_on + 1) * 0.05, 2)))
+            cur_s = None
+            last_on = None
+    if cur_s is not None and last_on is not None and (last_on - cur_s + 1) >= min_hops:
+        raw_gaps.append((round(cur_s * 0.05, 2), round((last_on + 1) * 0.05, 2)))
+
+    out_gaps: list[tuple[float, float]] = []
+    max_w = max(float(min_gap_s), float(max_window_s))
+    for gs, ge in raw_gaps:
+        dur = ge - gs
+        if dur <= max_w:
+            out_gaps.append((gs, ge))
+        else:
+            n_slices = max(2, int(math.ceil(dur / max_w)))
+            step = dur / n_slices
+            for idx in range(n_slices):
+                s_i = round(gs + idx * step, 2)
+                e_i = round(ge if idx == n_slices - 1 else (gs + (idx + 1) * step), 2)
+                if (e_i - s_i) >= float(min_gap_s):
+                    out_gaps.append((s_i, e_i))
+    return out_gaps
+
+
+def _subtract_intervals(gs: float, ge: float, covered_list: list[tuple[float, float]], min_sub_s: float = 0.40) -> list[tuple[float, float]]:
+    clipped = sorted(
+        (max(gs, float(cs)), min(ge, float(ce)))
+        for cs, ce in covered_list
+        if min(ge, float(ce)) > max(gs, float(cs))
+    )
+    merged: list[list[float]] = []
+    for cs, ce in clipped:
+        if merged and cs <= merged[-1][1] + 1e-6:
+            merged[-1][1] = max(merged[-1][1], ce)
+        else:
+            merged.append([cs, ce])
+    uncovered: list[tuple[float, float]] = []
+    cur = gs
+    for cs, ce in merged:
+        if cs - cur >= min_sub_s - 1e-6:
+            uncovered.append((round(cur, 2), round(cs, 2)))
+        cur = max(cur, ce)
+    if ge - cur >= min_sub_s - 1e-6:
+        uncovered.append((round(cur, 2), round(ge, 2)))
+    return uncovered
+
+
+def run_micro_whisper_gap_fallback(
+    model,
+    segs: list[dict],
+    gaps: list[tuple[float, float]],
+    voc_audio: np.ndarray,
+    raw_audio: np.ndarray,
+    whisper_lang: str | None,
+    source_lang: str = "zh",
+    sr: int = 16000,
+) -> tuple[list[dict], list[dict]]:
+    """Probe targeted hybrid gaps with Micro-Whisper and certify remaining uncovered sub-gaps."""
+    if not gaps:
+        return [], []
+
+    if voc_audio is not None and len(voc_audio) > 0 and raw_audio is not None and len(raw_audio) > 0:
+        n = min(len(voc_audio), len(raw_audio))
+        mix_audio = (0.75 * voc_audio[:n] + 0.25 * raw_audio[:n]).astype(np.float32)
+    elif voc_audio is not None and len(voc_audio) > 0:
+        mix_audio = np.asarray(voc_audio, dtype=np.float32)
+    else:
+        mix_audio = np.asarray(raw_audio if raw_audio is not None else [], dtype=np.float32)
+
+    recovered: list[dict] = []
+    verified_non_speech_gaps: list[dict] = []
+    dur_s = len(mix_audio) / float(sr) if sr > 0 else 0.0
+
+    for gs_raw, ge_raw in gaps:
+        gs, ge = float(gs_raw), float(ge_raw)
+        pad_s = max(0.0, gs - 0.15)
+        pad_e = min(dur_s, ge + 0.15)
+        chunk = mix_audio[int(round(pad_s * sr)):int(round(pad_e * sr))]
+        accepted_in_gap: list[tuple[float, float]] = []
+
+        if len(chunk) >= int(0.18 * sr):
+            w_segs, _ = model.transcribe(
+                chunk,
+                language=whisper_lang,
+                beam_size=2,
+                vad_filter=True,
+                no_speech_threshold=0.55,
+                condition_on_previous_text=False,
+            )
+            for ws in list(w_segs):
+                txt = (getattr(ws, "text", "") or "").strip()
+                no_sp = float(getattr(ws, "no_speech_prob", 0.0))
+                avg_lp = float(getattr(ws, "avg_logprob", -0.3))
+                if (
+                    txt
+                    and len(cjk_alnum_chars(txt)) >= 1
+                    and (not _is_hallucination(txt))
+                    and no_sp < 0.72
+                    and avg_lp > -1.05
+                ):
+                    st = round(max(gs, pad_s + float(getattr(ws, "start", 0.0))), 3)
+                    et = round(min(ge, pad_s + float(getattr(ws, "end", 0.0))), 3)
+                    if (et - st) < 0.18:
+                        continue
+                    cand = {
+                        "id": -1,
+                        "start": st,
+                        "end": et,
+                        "text": txt,
+                        "avg_logprob": round(avg_lp, 3),
+                        "source": "whisper_gap_fallback",
+                    }
+                    ok, _reason = _accept_pass2b_candidate(cand, list(segs) + recovered, source_lang=source_lang)
+                    if ok:
+                        recovered.append(cand)
+                        accepted_in_gap.append((float(cand["start"]), float(cand["end"])))
+
+        for ns_s, ns_e in _subtract_intervals(gs, ge, accepted_in_gap, min_sub_s=0.40):
+            verified_non_speech_gaps.append({
+                "start": ns_s,
+                "end": ns_e,
+                "duration": round(ns_e - ns_s, 2),
+                "ambiguous_vocal": False,
+                "source": "micro_whisper_verified_non_speech",
+            })
+
+    return recovered, verified_non_speech_gaps
+
+
+def _run_pass1_transcribe(model, pass1_audio: np.ndarray, transcribe_kwargs: dict):
+    try:
+        from faster_whisper import BatchedInferencePipeline, WhisperModel
+    except ImportError:
+        BatchedInferencePipeline = None
+        WhisperModel = None
+
+    use_batched = (
+        BatchedInferencePipeline is not None
+        and WhisperModel is not None
+        and isinstance(WhisperModel, type)
+        and isinstance(model, WhisperModel)
+    )
+    if use_batched:
+        batch_size = ap.detect_whisper_batch_size() if (ap and hasattr(ap, "detect_whisper_batch_size")) else 8
+        try:
+            batched = BatchedInferencePipeline(model=model)
+            return batched.transcribe(pass1_audio, batch_size=batch_size, **transcribe_kwargs)
+        except Exception as exc:
+            print(f"[ASR] BatchedInferencePipeline failed ({exc}); falling back to model.transcribe", flush=True)
+    return model.transcribe(pass1_audio, **transcribe_kwargs)
+
+
 def _decode_unit_audio(video_path: str, vocals_path: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     raw_audio = decode_audio_16k(video_path)
     if vocals_path and os.path.exists(vocals_path):
@@ -1265,7 +1564,7 @@ def _run_multipass_with_loaded_model(
     )
     if prompt:
         transcribe_kwargs["initial_prompt"] = prompt
-    segments_gen, _ = model.transcribe(pass1_audio, **transcribe_kwargs)
+    segments_gen, _ = _run_pass1_transcribe(model, pass1_audio, transcribe_kwargs)
 
     results = []
     hallucinated_spans = []
@@ -1446,7 +1745,80 @@ def _resolve_asr_workers(todo_len: int, cli_workers: int = 0) -> int:
     return max(1, min(todo_len, auto_streams))
 
 
-def _run_warm_asr_shard(shard: list[dict], model_size: str, shard_label: str = "WHISPER") -> None:
+def _apply_unit_diarization(
+    segs: list[dict],
+    voc_audio_or_path,
+    video_path: str,
+    ws: str,
+    enable_diar: bool = True,
+    diar_thresh: float = 0.55,
+) -> list[dict]:
+    if not enable_diar:
+        return segs
+    try:
+        import speaker_diar
+    except ImportError as exc:
+        print(f"[DIAR] speaker_diar unavailable ({exc}); skipping diarization", flush=True)
+        return segs
+    try:
+        allow_dl = os.path.isfile(video_path) and os.path.getsize(video_path) >= 4096
+        diar_res = speaker_diar.diarize_segments(
+            segs=segs,
+            voc_audio=voc_audio_or_path,
+            video_path=video_path,
+            workspace=ws,
+            thresh=diar_thresh,
+            allow_download=allow_dl,
+        )
+        return diar_res.get("segments") or segs
+    except Exception as exc:
+        print(f"[DIAR] Diarization warning for {os.path.basename(ws)} ({exc}); keeping segments without speaker_cluster", flush=True)
+        return segs
+
+
+def _save_unit_stage1_outputs(
+    job: dict,
+    segs_saved: list[dict],
+    p2b_saved: dict,
+    model_size: str,
+    mode: str,
+    effective_mode: str,
+) -> None:
+    _atomic_write_json(job["asr_json"], segs_saved)
+    _atomic_write_json(job["p2b_json"], p2b_saved)
+    _atomic_write_json(job["asr_cache_p"], {
+        "key": job["asr_key"],
+        "version": ASR_PIPELINE_VERSION,
+        "model": model_size,
+        "source_lang": job["source_lang"],
+        "mode": mode,
+        "effective_mode": effective_mode,
+    })
+    _sync_build_state_stage1_key(job["ws"], job["asr_key"])
+    try:
+        _atomic_write_json(job["global_asr_p"], {
+            "key": job["asr_key"],
+            "version": ASR_PIPELINE_VERSION,
+            "model": model_size,
+            "source_lang": job["source_lang"],
+            "mode": mode,
+            "effective_mode": effective_mode,
+            "segments": segs_saved,
+            "pass2b_report": p2b_saved,
+        })
+    except Exception:
+        pass
+
+
+def _run_warm_asr_shard(
+    shard: list[dict],
+    model_size: str,
+    shard_label: str = "WHISPER",
+    mode: str = "whisper",
+    enable_diar: bool = True,
+    diar_thresh: float = 0.55,
+    defer_save: bool = False,
+) -> None:
     if not shard:
         return
     bk_eng = ap.detect_asr_backend(sys.executable)["engine"] if ap else "mlx"
@@ -1473,23 +1845,15 @@ def _run_warm_asr_shard(shard: list[dict], model_size: str, shard_label: str = "
                         source_lang=job["source_lang"],
                         whisper_lang=w_lang,
                     )
-                    _atomic_write_json(job["asr_cache_p"], {
-                        "key": job["asr_key"],
-                        "version": ASR_PIPELINE_VERSION,
-                        "model": model_size,
-                        "source_lang": job["source_lang"],
-                    })
-                    _sync_build_state_stage1_key(job["ws"], job["asr_key"])
-                    try:
-                        _atomic_write_json(job["global_asr_p"], {
-                            "key": job["asr_key"],
-                            "version": ASR_PIPELINE_VERSION,
-                            "model": model_size,
-                            "segments": segs_saved,
-                            "pass2b_report": p2b_saved,
-                        })
-                    except Exception:
-                        pass
+                    job["final_segs"] = segs_saved
+                    job["p2b_report"] = p2b_saved
+                    job["effective_mode"] = job.get("effective_mode") or "whisper_batched"
+                    if not defer_save:
+                        segs_saved = _apply_unit_diarization(
+                            segs_saved, voc_audio, job["video_path"], job["ws"],
+                            enable_diar=enable_diar, diar_thresh=diar_thresh,
+                        )
+                        _save_unit_stage1_outputs(job, segs_saved, p2b_saved, model_size, mode, job["effective_mode"])
         finally:
             del model
             try:
@@ -1502,6 +1866,165 @@ def _run_warm_asr_shard(shard: list[dict], model_size: str, shard_label: str = "
                 pass
 
 
+def _run_hybrid_todo_batch(
+    todo: list[dict],
+    model_size: str,
+    mode: str,
+    ocr_device: str,
+    enable_diar: bool,
+    diar_thresh: float,
+) -> None:
+    """Run OCR-primary + lazy Micro-Whisper gap fallback + Batched Whisper fallback + sequential CAM++ diarization."""
+    try:
+        import ocr_hardsub
+    except ImportError as exc:
+        print(f"[OCR] ocr_hardsub unavailable ({exc}); falling back to Whisper", flush=True)
+        ocr_hardsub = None
+
+    for job in todo:
+        ws = job["ws"]
+        bn = os.path.basename(ws)
+        if ocr_hardsub is not None:
+            try:
+                ocr_res = ocr_hardsub.run_hardsub_ocr(
+                    job["video_path"], workspace=ws, ocr_device=ocr_device
+                )
+            except Exception as exc:
+                print(f"[OCR] {bn}: hardsub OCR failed ({exc}); falling back to Whisper", flush=True)
+                ocr_res = {"has_hardsub": False, "spans": []}
+        else:
+            ocr_res = {"has_hardsub": False, "spans": []}
+
+        if ocr_res.get("has_hardsub") and ocr_res.get("spans"):
+            raw_audio, voc_audio, pass1_audio = _decode_unit_audio(job["video_path"], job["vocals_path"])
+            voice_mask, merged_bursts = _compute_unit_voice_mask_and_bursts(voc_audio, raw_audio, sr=16000)
+            vocal_ocr, dropped_silent = vocal_gate_ocr_spans(ocr_res["spans"], voice_mask, voc_audio, sr=16000)
+            if vocal_ocr:
+                snapped = snap_and_split_segments(vocal_ocr, voice_mask)
+                gaps = find_hybrid_micro_whisper_gaps(snapped, voice_mask, merged_bursts)
+                print(
+                    f"[OCR HYBRID] {bn}: ocr_spans={len(ocr_res['spans'])}, kept={len(vocal_ocr)} "
+                    f"(dropped_silent={len(dropped_silent)}), snapped={len(snapped)}, micro_gaps={len(gaps)}",
+                    flush=True,
+                )
+                job["effective_mode"] = "ocr_hybrid"
+                job["snapped"] = snapped
+                job["gaps"] = gaps
+                job["voice_mask"] = voice_mask
+                job["voc_audio"] = voc_audio
+                job["raw_audio"] = raw_audio
+                continue
+
+        if mode == "ocr":
+            print(f"[OCR] {bn}: no hardsubs found under --mode ocr; falling back to Whisper", flush=True)
+        job["effective_mode"] = "whisper_batched"
+        job["needs_full_whisper"] = True
+
+    whisper_jobs = [j for j in todo if j.get("needs_full_whisper") or j.get("gaps")]
+    if whisper_jobs:
+        bk_eng = ap.detect_asr_backend(sys.executable)["engine"] if ap else "mlx"
+        print(f"[LAZY WHISPER] Loading Whisper ({model_size}) ONCE for {len(whisper_jobs)}/{len(todo)} unit(s)...", flush=True)
+        with _whisper_gpu_ctx(bk_eng):
+            model = load_whisper(model_size)
+            try:
+                for job in whisper_jobs:
+                    w_lang = None if job["source_lang"] == "auto" else job["source_lang"]
+                    if job.get("effective_mode") == "ocr_hybrid":
+                        t_fb = time.time()
+                        recovered, verified_ns = run_micro_whisper_gap_fallback(
+                            model=model,
+                            segs=job["snapped"],
+                            gaps=job["gaps"],
+                            voc_audio=job["voc_audio"],
+                            raw_audio=job["raw_audio"],
+                            whisper_lang=w_lang,
+                            source_lang=job["source_lang"],
+                            sr=16000,
+                        )
+                        if recovered:
+                            merged = snap_and_split_segments(job["snapped"] + recovered, job["voice_mask"])
+                            final_segs = enforce_monotonic_segments(merged, min_dur_s=0.15, min_gap_s=0.02)
+                        else:
+                            final_segs = enforce_monotonic_segments(job["snapped"], min_dur_s=0.15, min_gap_s=0.02)
+                        p2b_report = {
+                            "pipeline_version": ASR_PIPELINE_VERSION,
+                            "mode": "ocr_hybrid",
+                            "gaps_probed": len(job["gaps"]),
+                            "encoder_calls": len(job["gaps"]),
+                            "recovered_total": len(recovered),
+                            "dedup_rejected": 0,
+                            "recovered_by_band": {"whisper_gap_fallback": len(recovered)} if recovered else {},
+                            "verified_non_speech_gaps": verified_ns,
+                            "unrecovered_vocal_gaps": [],
+                        }
+                        print(
+                            f"[MICRO-WHISPER] {os.path.basename(job['ws'])}: probed={len(job['gaps'])}, "
+                            f"recovered={len(recovered)}, verified_non_speech={len(verified_ns)} in {time.time()-t_fb:.2f}s",
+                            flush=True,
+                        )
+                        job["final_segs"] = final_segs
+                        job["p2b_report"] = p2b_report
+                    else:
+                        t_u = time.time()
+                        raw_audio, voc_audio, pass1_audio = _decode_unit_audio(job["video_path"], job["vocals_path"])
+                        segs_saved, p2b_saved = _run_multipass_with_loaded_model(
+                            t0=t_u,
+                            model=model,
+                            raw_audio=raw_audio,
+                            voc_audio=voc_audio,
+                            pass1_audio=pass1_audio,
+                            out_json=job["asr_json"],
+                            source_lang=job["source_lang"],
+                            whisper_lang=w_lang,
+                        )
+                        job["final_segs"] = segs_saved
+                        job["p2b_report"] = p2b_saved
+                        job["voc_audio"] = voc_audio
+            finally:
+                del model
+                try:
+                    import gc
+                    gc.collect()
+                    import torch
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+
+    for job in todo:
+        if "final_segs" not in job:
+            job["final_segs"] = enforce_monotonic_segments(job["snapped"], min_dur_s=0.15, min_gap_s=0.02)
+            job["p2b_report"] = {
+                "pipeline_version": ASR_PIPELINE_VERSION,
+                "mode": "ocr_hybrid",
+                "gaps_probed": 0,
+                "encoder_calls": 0,
+                "recovered_total": 0,
+                "dedup_rejected": 0,
+                "recovered_by_band": {},
+                "verified_non_speech_gaps": [],
+                "unrecovered_vocal_gaps": [],
+            }
+
+        voc_src = job.get("voc_audio")
+        if voc_src is None:
+            voc_src = job["vocals_path"] if os.path.exists(job["vocals_path"]) else job["video_path"]
+        final_segs = _apply_unit_diarization(
+            job["final_segs"], voc_src, job["video_path"], job["ws"],
+            enable_diar=enable_diar, diar_thresh=diar_thresh,
+        )
+        _save_unit_stage1_outputs(
+            job,
+            final_segs,
+            job["p2b_report"],
+            model_size=model_size,
+            mode=mode,
+            effective_mode=job.get("effective_mode", mode),
+        )
+        for k in ("voc_audio", "raw_audio", "voice_mask", "snapped"):
+            job.pop(k, None)
+
+
 def run_units_asr_batch(
     unit_specs: list[tuple[str, str]],
     cli_source_lang: str | None = None,
@@ -1510,15 +2033,20 @@ def run_units_asr_batch(
     skip_waveform: bool = False,
     force: bool = False,
     workers: int = 0,
+    mode: str = "auto",
+    ocr_device: str = "auto",
+    enable_diar: bool = True,
+    diar_thresh: float = 0.55,
 ) -> None:
     """
     Process 1..N units cleanly:
       1. Enforce Stage 0 gate & resolve pure content SHA-256 ASR cache keys.
       2. Restore cache hits instantaneously without touching GPU.
-      3. Load Whisper ONCE per warm worker stream (scaled to VRAM capacity when --workers > 1)
-         while pre-decoding unit k+1 audio in a background CPU thread.
+      3. In auto/ocr mode: run OCR + vocal gate + Micro-Whisper gap fallback (lazy Whisper) + CAM++.
+      4. In whisper mode / no-hardsub fallback: run Batched Whisper + Multi-Band Pass 2B + CAM++.
     """
     model_size = cli_model or os.environ.get("AICN_WHISPER_MODEL", "large-v3")
+    eff_mode = (mode or "auto").strip().lower()
     todo = []
     all_workspaces = []
 
@@ -1538,7 +2066,7 @@ def run_units_asr_batch(
         source_lang = resolve_source_language(ws, cli_source_lang)
         vid_sha = _fast_file_sig(video_path)
         voc_sha = _fast_file_sig(vocals_path)
-        asr_key = _stage1_asr_key(vid_sha, voc_sha, model_size, source_lang)
+        asr_key = _stage1_asr_key(vid_sha, voc_sha, model_size, source_lang, mode=eff_mode)
 
         asr_cache_p = os.path.join(ws, ".cache", "stage1_asr_cache.json")
         global_asr_p = _global_asr_cache_path(ws, asr_key)
@@ -1561,7 +2089,12 @@ def run_units_asr_batch(
             if "pass2b_report" in g_payload:
                 _atomic_write_json(p2b_json, g_payload["pass2b_report"])
             _atomic_write_json(asr_cache_p, {
-                "key": asr_key, "version": ASR_PIPELINE_VERSION, "model": model_size, "source_lang": source_lang,
+                "key": asr_key,
+                "version": ASR_PIPELINE_VERSION,
+                "model": model_size,
+                "source_lang": source_lang,
+                "mode": g_payload.get("mode", eff_mode),
+                "effective_mode": g_payload.get("effective_mode", eff_mode),
             })
             _sync_build_state_stage1_key(ws, asr_key)
             print(
@@ -1583,19 +2116,44 @@ def run_units_asr_batch(
             })
 
     if todo:
-        n_workers = _resolve_asr_workers(len(todo), cli_workers=workers)
-        print(f"[WARM ASR] Loading Whisper ({model_size}) across {n_workers} worker stream(s) for {len(todo)} unit(s)...", flush=True)
-        if n_workers <= 1:
-            _run_warm_asr_shard(todo, model_size=model_size, shard_label="ASR")
+        if eff_mode in ("auto", "ocr"):
+            _run_hybrid_todo_batch(
+                todo=todo,
+                model_size=model_size,
+                mode=eff_mode,
+                ocr_device=ocr_device,
+                enable_diar=enable_diar,
+                diar_thresh=diar_thresh,
+            )
         else:
-            shards = [todo[i::n_workers] for i in range(n_workers)]
-            with ThreadPoolExecutor(max_workers=n_workers) as wex:
-                futs = [
-                    wex.submit(_run_warm_asr_shard, sh, model_size, f"ASR-W{wi+1}")
-                    for wi, sh in enumerate(shards) if sh
-                ]
-                for f in futs:
-                    f.result()
+            n_workers = _resolve_asr_workers(len(todo), cli_workers=workers)
+            print(f"[WARM ASR] Loading Whisper ({model_size}) across {n_workers} worker stream(s) for {len(todo)} unit(s)...", flush=True)
+            if n_workers <= 1:
+                _run_warm_asr_shard(
+                    todo, model_size=model_size, shard_label="ASR",
+                    mode=eff_mode, enable_diar=enable_diar, diar_thresh=diar_thresh, defer_save=False,
+                )
+            else:
+                shards = [todo[i::n_workers] for i in range(n_workers)]
+                with ThreadPoolExecutor(max_workers=n_workers) as wex:
+                    futs = [
+                        wex.submit(
+                            _run_warm_asr_shard, sh, model_size, f"ASR-W{wi+1}",
+                            eff_mode, False, diar_thresh, True,
+                        )
+                        for wi, sh in enumerate(shards) if sh
+                    ]
+                    for f in futs:
+                        f.result()
+                for job in todo:
+                    voc_src = job["vocals_path"] if os.path.exists(job["vocals_path"]) else job["video_path"]
+                    segs_d = _apply_unit_diarization(
+                        job["final_segs"], voc_src, job["video_path"], job["ws"],
+                        enable_diar=enable_diar, diar_thresh=diar_thresh,
+                    )
+                    _save_unit_stage1_outputs(
+                        job, segs_d, job["p2b_report"], model_size, eff_mode, job.get("effective_mode", "whisper_batched")
+                    )
 
     if not skip_waveform and all_workspaces:
         from analyze_voice_waveform import analyze_waveform_and_clauses
@@ -1607,13 +2165,17 @@ def run_units_asr_batch(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run Stage 1 Multi-Pass Whisper ASR and Acoustic Waveform Audit.")
+    parser = argparse.ArgumentParser(description="Run Stage 1 Hybrid OCR/Whisper ASR and Acoustic Waveform Audit.")
     parser.add_argument("--video", required=False, default="", help="Source video path (optional when --workspace or --units is given).")
     parser.add_argument("--workspace", required=False, default="", help="Single unit workspace path (workspace/<slug>).")
     parser.add_argument("--units", required=False, default="", help="Comma-separated unit workspace paths for warm multi-unit batch ASR.")
     parser.add_argument("--workers", type=int, default=0, help="Parallel Whisper worker streams when VRAM allows (0=auto).")
     parser.add_argument("--source-lang", default=None, help="Source language code for Whisper (e.g. zh, en, auto).")
     parser.add_argument("--model", default=None, help="Whisper model size (default: AICN_WHISPER_MODEL or 'large-v3').")
+    parser.add_argument("--mode", choices=["auto", "ocr", "whisper"], default="auto", help="Stage 1 mode (default: auto)")
+    parser.add_argument("--ocr-device", choices=["auto", "cpu", "cuda"], default="auto", help="RapidOCR device (default: auto)")
+    parser.add_argument("--no-diar", action="store_true", help="Disable CAM++ speaker diarization")
+    parser.add_argument("--diar-thresh", type=float, default=0.55, help="CAM++ speaker clustering cosine distance threshold")
     parser.add_argument("--skip-asr", action="store_true", help="Skip Whisper ASR if 01_asr_raw_segments.json already exists.")
     parser.add_argument("--skip-waveform", action="store_true", help="Skip trailing analyze_waveform_and_clauses call.")
     parser.add_argument("--force", action="store_true", help="Ignore Stage 1 content-hash cache and re-run ASR.")
@@ -1637,6 +2199,10 @@ def main():
         skip_waveform=args.skip_waveform,
         force=args.force,
         workers=args.workers,
+        mode=args.mode,
+        ocr_device=args.ocr_device,
+        enable_diar=not args.no_diar,
+        diar_thresh=args.diar_thresh,
     )
 
 

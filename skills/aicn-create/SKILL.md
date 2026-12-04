@@ -35,18 +35,18 @@ Initialize a relocation-safe Series Hub (`workspace/<slug>/`), ingest immutable 
    *(For English DramaDunyam series, pass `--source-lang en`.)*
 
 3. **Download raw episodes & official HD poster into the Hub:**
-   Save raw episodes strictly into `workspace/<slug>/source_inbox/<batch>/epNN.mp4` (immutable; never edit raw files) and HD source poster into `workspace/<slug>/posters/official_poster_<slug>_zh.jpg` via `hg_tool.cjs`, `dy_tool.py`, or `dd_tool.py`.
+   Save raw episodes strictly into `workspace/<slug>/source_inbox/<batch>/epNN.mp4` (immutable; never edit raw files) and HD source poster into `workspace/<slug>/posters/official_poster_<slug>_zh.jpg` via `<aicn>/scripts/hg_tool.cjs` (includes automatic 3× per-episode exponential-backoff retry `--retries 3` on transient CDN/network failures), `<aicn>/scripts/dy_tool.py`, or `<aicn>/scripts/dd_tool.py`.
 
 4. **Initialize each ~10-episode internal working batch (`units/<batch>`) & adopt:**
+   Unit 1 automatically locks series-wide `target_resolution` in `series_config.json` (preserving any pre-configured `target_fps`), and subsequent units with mismatched resolutions auto-normalize to `target_resolution` at Stage 0:
    ```bash
    $AICN_PY <aicn>/scripts/init_workspace.py \
      --episodes-dir <hub>/source_inbox/<batch> \
-     --workspace-root <hub>/units \
-     --slug <batch> \
+     --workspace-root <project-root>/workspace \
+     --series-slug <slug> \
+     --unit-slug <batch> \
      --topology series_episodic \
-     --localization-mode voice_dub \
-     --series-hub <hub> \
-     --brand-dir <project-root>/workspace/branding-dau-do
+     --mode voice_dub
    $AICN_PY <aicn>/scripts/aicn.py adopt --unit <hub>/units/<batch>
    ```
    Verify `discover` shows `P-----` (`stage_0_gate.json` = `100/100`) on every created batch.

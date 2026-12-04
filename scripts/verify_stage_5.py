@@ -112,17 +112,28 @@ def main():
     cv_ok = False
     cv_detail = "Missing data/04_qa_frames_manifest.json"
     frames_list = []
+    cs_verified = None
     if os.path.exists(manifest_path):
         with open(manifest_path, "r", encoding="utf-8") as f:
-            frames_list = json.load(f).get("frames", [])
+            mdata = json.load(f)
+        frames_list = mdata.get("frames", [])
         missing_jpgs = []
         for item in frames_list:
             f_abs = os.path.join(ws, item["rel_path"])
             if not os.path.exists(f_abs) or sha256_file(f_abs) != item.get("sha256"):
                 missing_jpgs.append(item["filename"])
+        cs = mdata.get("contact_sheet")
+        cs_ok = True
+        cs_note = ""
+        if isinstance(cs, dict):
+            cs_abs = os.path.join(ws, str(cs.get("rel_path") or ""))
+            cs_ok = bool(cs.get("rel_path")) and os.path.exists(cs_abs) and sha256_file(cs_abs) == cs.get("sha256")
+            cs_verified = cs_ok
+            if not cs_ok:
+                cs_note = f", contact_sheet=MISSING_OR_HASH_MISMATCH({cs.get('rel_path')})"
         min_req_frames = 10 if vid_dur >= 4.0 else 1
-        cv_ok = len(frames_list) >= min_req_frames and len(missing_jpgs) == 0
-        cv_detail = f"frames={len(frames_list)} (need >={min_req_frames}), missing_or_corrupt_jpgs={missing_jpgs}"
+        cv_ok = len(frames_list) >= min_req_frames and len(missing_jpgs) == 0 and cs_ok
+        cv_detail = f"frames={len(frames_list)} (need >={min_req_frames}), missing_or_corrupt_jpgs={missing_jpgs}{cs_note}"
 
     # Check 4: Agent Visual Inspection Report (04_qa_review_report.md)
     report_ok = False
@@ -208,6 +219,7 @@ def main():
 
     metrics = {
         "qa_frames_verified": len(frames_list),
+        "qa_contact_sheet_verified": cs_verified,
         "final_mp4_path": f"media/final_{slug}_vi.mp4" if promoted_ok else None,
         "final_mp4_size_bytes": os.path.getsize(final_mp4) if promoted_ok else 0,
     }

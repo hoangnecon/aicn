@@ -6,7 +6,7 @@ description: Use when synthesizing Vietnamese dub audio with VieNeu CUDA, mixing
 # Producing Audio, Watermark Render & Full-Series Release (`/aicn-produce`)
 
 ## Overview
-Execute **Stage 3 → Stage 6** using VRAM-pooled warm CUDA batching (`VieNeu v3 Turbo` `infer_batch(16)`), indivisible utterance pacing (`rubberband` R3), single-STFT `follow_hold` vocal-carved mixing (`-16 LUFS`), lock-free hardware rendering (`h264_nvenc`/`hevc_nvenc` `overlay_cuda` or `videotoolbox`), visual Stage 5 QA, and full-series stream-copy release (`merge-series` + `brand-poster`).
+Execute **Stage 3 → Stage 6** using VRAM-pooled warm CUDA batching (`VieNeu v3 Turbo` `infer_batch(16)`), indivisible utterance pacing (`rubberband` R3), single-STFT `follow_hold` vocal-carved mixing (`-14 LUFS` with automatic loud-vocal `compute_safe_dub_gain_db` clamping preserving `original_present >= -6.0 dB`), lock-free hardware rendering (`h264_nvenc`/`hevc_nvenc` `overlay_cuda` or `videotoolbox`), `3x4` `qa_contact_sheet.jpg` visual Stage 5 QA, and full-series stream-copy release (`merge-series` + `brand-poster`).
 
 - `<aicn>`: `$AICN_HOME` if set, else `~/.gemini/config/plugins/aicn` (`../..` from this skill).
 - `$AICN_PY`: `C:\Work\Tools\VieNeu-TTS\.venv\Scripts\python.exe` (Windows) or `/Users/Shared/Tools/VieNeu-TTS/.venv/bin/python` (macOS).
@@ -25,8 +25,8 @@ Execute **Stage 3 → Stage 6** using VRAM-pooled warm CUDA batching (`VieNeu v3
    *(Pass `--units <u1>,<u2>` to produce specific batches.)*
    - **If Stage 3 fails fast on utterance overflow:** NEVER pass `--allow-overflow` for production. Shorten the overflowing `tts_text` cues listed in console/`03_dub_sentences.json`, re-run `validate_bilingual_script.py`, and re-run `produce` (`100%` cache hit on unchanged utterances).
 
-2. **Visually inspect EVERY batch's `frames/qa/*.jpg` via `read_file` & sign Gate 5:**
-   Open the extracted QA frames listed in `<unit>/data/04_qa_frames_manifest.json` with `read_file`. Confirm dual-corner channel branding (`13_top_left_logo_large.png` + `15_top_right_vietsub_floating.png`), aspect integrity, and zero visual corruption. Log each frame `PASS` in `<unit>/04_qa_review_report.md`, then promote `.staging_final.mp4 -> media/final_<batch>_vi.mp4`:
+2. **Visually inspect EVERY batch's `frames/qa/qa_contact_sheet.jpg` via `read_file` & sign Gate 5:**
+   Open `<unit>/frames/qa/qa_contact_sheet.jpg` (1 `read_file` call per batch for the `3x4` labeled grid; zoom into individual `frames/qa/frame_*s.jpg` only on anomalies). Confirm dual-corner channel branding (`13_top_left_logo_large.png` + `15_top_right_vietsub_floating.png`), aspect integrity, and zero visual corruption. Log each frame `PASS` in `<unit>/04_qa_review_report.md`, then promote `.staging_final.mp4 -> media/final_<batch>_vi.mp4`:
    ```bash
    $AICN_PY <aicn>/scripts/verify_stage_5.py --workspace <unit>
    ```
@@ -50,4 +50,4 @@ Execute **Stage 3 → Stage 6** using VRAM-pooled warm CUDA batching (`VieNeu v3
 
 ## Common Mistakes
 - **Uploading individual `units/*` MP4s:** Strictly forbidden. Always run `merge-series` for the single full-series master.
-- **Signing Stage 5 without opening `frames/qa/*.jpg` via `read_file`:** Blind QA misses clipped logos or wrong aspect overlays.
+- **Signing Stage 5 without opening `frames/qa/qa_contact_sheet.jpg` via `read_file`:** Blind QA misses clipped logos or wrong aspect overlays.

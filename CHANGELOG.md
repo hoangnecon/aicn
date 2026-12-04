@@ -1,5 +1,24 @@
 # Changelog
 
+## 3.3.0 (2026-12-05)
+- **Hardsub OCR-First Hybrid Stage 1 (`ocr-1.0`), CAM++ Cross-Unit Diarization (`diar-1.0`), `3x4` Contact Sheet Visual QA & 4 P0 Bottleneck Fixes:**
+  - **Hardsub OCR-First Extraction (`scripts/ocr_hardsub.py`, `ocr-1.0`):**
+    - Fast bottom-35% ROI detector (`detect_hardsub_roi`), NVDEC `-hwaccel cuda` decode with transparent CPU fallback (`extract_visual_runs`), stroke-outline differencing (`subtitle_stroke_mask` + `mask_iou >= 0.60`, selecting the highest-stroke-density center frame per run), CPU-capped parallel RapidOCR (`<= 4` workers × `intra_op_num_threads=2`, `det_limit_type="max"`, `det_limit_side_len=640`, `use_cls=False`, `width_height_ratio=-1`), progressive/bouncing subtitle coalescing (`coalesce_ocr_spans`), and pure content-SHA-256 caching (`<global_cache>/ocr_hardsub/`).
+    - Measured on 16.4-min Tập 5 `unit_01`: **`62.5s` cold / `0.70s` warm cache** (vs `294.98s` legacy Whisper = **`4.7×` speedup**), `471` spans, `100%` homophone accuracy (`麦乳精=2`, `卖乳精=0`).
+  - **CAM++ Speaker Diarization & Series Speaker Bank (`scripts/speaker_diar.py`, `diar-1.0`):**
+    - Thread-capped parallel `sherpa-onnx` CAM++ extractor (`4` workers × `2` threads = `6.64s` for `471` cues on `unit_01`), two-stage cosine clustering (`thresh=0.55`), relocation-safe cross-unit `series_speaker_bank.json` (`reconcile_with_series_bank`, greedy 1-to-1 matching + idempotent per-unit weighted centroids), parallel `frames/audit/speaker_portraits.jpg` (`5.02s`), and graceful fallback when `sherpa_onnx`/model unavailable.
+  - **Stage 1 Hybrid Integration (`scripts/aicn_platform.py`, `scripts/run_asr_and_scan.py`, `scripts/aicn.py`):**
+    - Added `--mode auto|ocr|whisper` (default `auto`) with isolated `stage1_asr_key` mode separation, `vocal_gate_ocr_spans`, `find_hybrid_micro_whisper_gaps` (covering failing acoustic bursts AND `>= 3.0s` unprobed vocal runs), lazy Whisper loading (`run_micro_whisper_gap_fallback` probing `35` gaps in `16.62s`, certifying `36` non-speech intervals), `BatchedInferencePipeline` fallback (`detect_whisper_batch_size`: `8` on 6 GB, `16` on `>= 10` GB, `4` on CPU) when `has_hardsub=False`, and concurrent `Demucs (GPU) || OCR (CPU+NVDEC)` in `aicn.py run-series --phase prep`.
+    - End-to-end `unit_01` Stage 1 Gate: **`100.0/100` PASS** (`71.24s` total, `98.4%` acoustic coverage, `2.55s` max unprobed vocal gap, `470/470` segments diarized).
+  - **`3x4` Contact Sheet Visual QA (`scripts/extract_audit_frames.py`, `scripts/composite_and_verify.py`, `scripts/verify_stage_1.py`, `scripts/verify_stage_5.py`):**
+    - Added orientation-aware `build_contact_sheet()` generating labeled `3x4` `frames/audit/audit_contact_sheet.jpg` (`1980×992`) and `frames/qa/qa_contact_sheet.jpg` (`12×` fewer `read_file` calls), SHA-256 verified in both manifests and gates while remaining 100% backward compatible with legacy manifests.
+  - **4 P0 Bottleneck Fixes (`scripts/init_workspace.py`, `scripts/aicn_audio.py`, `scripts/validate_bilingual_script.py`, `scripts/hg_tool.cjs`):**
+    - (a) Automatic series-wide `target_resolution` lock on Unit 1 + Stage 0 auto-normalization on mismatched units (preserving `target_fps` and `aresample` concat resync).
+    - (b) `compute_safe_dub_gain_db()` auto-clamping `lv_eff` / `dub_gain` on loud vocals so `-14 LUFS` mastering preserves `original_present >= -6.0 dB` while passing `dub_snr >= 10.0 dB`.
+    - (c) Tightened Stage 2 `1–2`-syllable VieNeu duration floor (`0.52s` / `0.68s`) and short-tempo headroom (`max_tempo_short - 0.10`) to catch tight overflows before Stage 3.
+    - (d) Per-episode 3× auto-retry (`--retries 3`, exponential backoff + `UpstreamSdkClient.invalidate`) on transient `hg_tool.cjs download` errors.
+  - **Tests:** Expanded regression suite to `149` passing tests (`test_ocr_hardsub.py`, `test_speaker_diar.py`, `test_stage1_hybrid.py`, `test_contact_sheet_qa.py`, `test_p0_bottleneck_fixes.py`).
+
 ## 3.2.0 (2026-11-29)
 - **Broadcast-Clean Anti-Distortion DSP (`aicn-audio-3.2`), Unified Multi-Band Audit (`asr-4.2` / `wf-4.2`) & True Content-Verified Hash Cache:**
   - **Zero-Zipper `voice_chain()`, Float64 SOS & Smoothed Single-STFT Mix (`scripts/aicn_audio.py`):**

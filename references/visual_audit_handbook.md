@@ -1,12 +1,14 @@
-# Visual Keyframe Audit & ASR Disambiguation Handbook (`v3.0.0`)
+# Visual Keyframe Audit & ASR Disambiguation Handbook (`v3.3.0`)
 
-Whisper ASR models process only the audio waveform. In fast-paced Chinese and English videos (short dramas, Bilibili tech essays, documentaries), audio-only transcription suffers from **homophone corruption**, **proper-noun misspelling**, and **English acronym mangling**. Visual keyframe auditing (`extract_audit_frames.py` → `frames/audit/frame_*s.jpg`) resolves these ambiguities before Stage 2 translation begins.
+In `v3.3.0`, Stage 1 (`run_asr_and_scan.py --mode auto`) automatically extracts on-screen Chinese dialogue via **Hardsub OCR (`ocr_hardsub.py`, `ocr-1.0`)** whenever centered bottom hardsubs are present (preserving exact characters such as `麦乳精`, `枣儿`, `蛋徒儿`, `黄爷爷` instead of phonetic Whisper homophones), tags utterances with cross-unit **CAM++ `speaker_cluster` IDs (`speaker_diar.py`, `diar-1.0`)**, and renders two high-leverage visual inspection sheets:
+- `frames/audit/audit_contact_sheet.jpg`: orientation-aware **`3x4` labeled contact sheet** covering all 12 audit keyframes in **1 `read_file` call** (`12×` fewer image reads; SHA-256 verified by `verify_stage_1.py` while remaining 100% backward compatible with individual `frames/audit/frame_XXXXs.jpg` zoom-ins).
+- `frames/audit/speaker_portraits.jpg`: 2–3 cleanest well-spaced frames per `SPK_xx` cluster so agents can map `SPK_01`, `SPK_02`, ... cleanly to character names and pronouns in `config/series_bible.json` (and `config/series_speaker_bank.json`).
 
 ---
 
-## 1. Visual Layers to Inspect in Every Extracted Audit Frame
+## 1. Visual Layers to Inspect in `audit_contact_sheet.jpg` & `speaker_portraits.jpg`
 
-When calling `read_file` on every frame in `data/01_extracted_audit_manifest.json` (`frames/audit/frame_XXXXs.jpg`), systematically inspect these visual cues:
+Inspect `frames/audit/audit_contact_sheet.jpg` and `frames/audit/speaker_portraits.jpg` via `read_file` first (opening individual `frames/audit/frame_XXXXs.jpg` only when zooming in on dense text or anomalies):
 
 | Visual Layer | What to Look For | Impact on Localization |
 | :--- | :--- | :--- |

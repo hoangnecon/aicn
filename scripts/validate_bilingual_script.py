@@ -60,7 +60,13 @@ def estimate_vieneu_tts_seconds(tts_text: str) -> float:
     inner = txt[:-1] if len(txt) > 1 else ""
     soft_pauses = len(re.findall(r"[,;:]", inner))
     hard_pauses = len(re.findall(r"[.!?…]", inner))
-    return (0.185 * vi_syls) + 0.22 + (en_words * 0.32) + (soft_pauses * 0.08) + (hard_pauses * 0.14)
+    est = (0.185 * vi_syls) + 0.22 + (en_words * 0.32) + (soft_pauses * 0.08) + (hard_pauses * 0.14)
+    total_syls = vi_syls + en_words
+    if total_syls == 1:
+        est = max(est, 0.52)
+    elif total_syls == 2:
+        est = max(est, 0.68)
+    return est
 
 
 def _load_stage3_pacing_cfg(ws: str | None) -> tuple[dict, dict]:
@@ -179,7 +185,7 @@ def check_tts_duration_budgets(
     lead_gap = float(cfg.get("lead_gap_s", 0.05))
     max_overhang = float(cfg.get("max_overhang_s", 1.20))
     cap_norm = max(1.05, float(cfg.get("max_tempo", 1.28)) - 0.02)
-    cap_short = max(cap_norm, float(cfg.get("max_tempo_short", 1.32)) - 0.02)
+    cap_short = max(1.05, float(cfg.get("max_tempo_short", 1.32)) - 0.10)
 
     groups = group_script_utterances_v3(
         segments,

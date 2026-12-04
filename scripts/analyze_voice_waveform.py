@@ -38,8 +38,8 @@ WAVEFORM_CACHE_VERSION = getattr(ap, "WAVEFORM_CACHE_VERSION", "wf-4.2")
 
 def decode_audio_16k(input_path: str, af_filter: str = "") -> np.ndarray:
     cmd = [ap.find_tool("ffmpeg") if ap else "ffmpeg", "-y", "-i", input_path]
-    if af_filter:
-        cmd.extend(["-af", af_filter])
+    eff_af = f"aresample=async=1:first_pts=0,{af_filter}" if af_filter else "aresample=async=1:first_pts=0"
+    cmd.extend(["-af", eff_af])
     cmd.extend(["-f", "s16le", "-ar", "16000", "-ac", "1", "pipe:1"])
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True)
     return np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
@@ -1135,6 +1135,26 @@ def analyze_waveform_and_clauses(workspace: str, target_segments_path: str = Non
         except Exception:
             pass2b_report = {}
             verified_non_speech = []
+
+    vis_ns_path = os.path.join(data_dir, "01_visual_non_speech.json")
+    if os.path.exists(vis_ns_path):
+        try:
+            with open(vis_ns_path, "r", encoding="utf-8") as vf:
+                for vn in json.load(vf) or []:
+                    if (
+                        isinstance(vn, dict)
+                        and vn.get("visual_evidence")
+                        and float(vn.get("end", 0.0)) > float(vn.get("start", 0.0))
+                    ):
+                        verified_non_speech.append({
+                            "start": float(vn["start"]),
+                            "end": float(vn["end"]),
+                            "ambiguous_vocal": False,
+                            "source": "visual_audit_verified",
+                            "visual_evidence": str(vn["visual_evidence"]),
+                        })
+        except Exception:
+            pass
 
     covered_or_verified = np.zeros(n_hops, dtype=bool)
     for s in segs:

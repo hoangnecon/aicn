@@ -201,13 +201,25 @@ def main():
             if (item["filename"] not in notes_txt) and (ts_str not in notes_txt) and (ts_float_str not in notes_txt):
                 unlogged_in_md.append(item["filename"])
 
+        cs = mdata.get("contact_sheet")
+        cs_ok = True
+        cs_note = ""
+        if isinstance(cs, dict):
+            cs_abs = os.path.join(ws, str(cs.get("rel_path") or ""))
+            cs_ok = bool(cs.get("rel_path")) and os.path.exists(cs_abs) and sha256_file(cs_abs) == cs.get("sha256")
+            metrics["audit_contact_sheet_verified"] = cs_ok
+            if not cs_ok:
+                cs_note = f", contact_sheet=MISSING_OR_HASH_MISMATCH({cs.get('rel_path')})"
+        else:
+            metrics["audit_contact_sheet_verified"] = None
+
         metrics["audit_frames_extracted"] = len(frames_list)
         metrics["audit_frames_unlogged"] = len(unlogged_in_md)
-        audit_ok = len(frames_list) >= 10 and len(missing_on_disk) == 0 and len(unlogged_in_md) == 0
+        audit_ok = len(frames_list) >= 10 and len(missing_on_disk) == 0 and len(unlogged_in_md) == 0 and cs_ok
         if audit_ok:
             audit_detail = f"All {len(frames_list)} extracted keyframes verified on disk and documented in 01_visual_audit_notes.md"
         else:
-            audit_detail = f"extracted={len(frames_list)} (>=10), missing_files={missing_on_disk}, unlogged_in_md={unlogged_in_md}"
+            audit_detail = f"extracted={len(frames_list)} (>=10), missing_files={missing_on_disk}, unlogged_in_md={unlogged_in_md}{cs_note}"
 
     checks.append({
         "id": "visual_audit_frames_inspected_and_logged",

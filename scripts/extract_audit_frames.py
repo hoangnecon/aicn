@@ -6,6 +6,7 @@ with SHA-256 hashes so verify_stage_1.py can enforce visual inspection in 01_vis
 """
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -19,6 +20,137 @@ try:
     import aicn_platform as ap
 except ImportError:
     ap = None
+
+
+def _load_contact_sheet_font(size: int):
+    from PIL import ImageFont
+    win_dir = os.environ.get("WINDIR", r"C:\Windows")
+    candidates = [
+        os.path.join(win_dir, "Fonts", "segoeui.ttf"),
+        os.path.join(win_dir, "Fonts", "msyh.ttc"),
+        os.path.join(win_dir, "Fonts", "arial.ttf"),
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/Library/Fonts/Arial Unicode.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ]
+    for cp in candidates:
+        if os.path.isfile(cp):
+            try:
+                return ImageFont.truetype(cp, size=size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def build_contact_sheet(
+    frame_items: list[dict],
+    workspace: str,
+    output_path: str,
+    title: str = "AICN Contact Sheet",
+    cols: int = 4,
+) -> dict | None:
+    """Compose a labeled cols-wide JPEG contact sheet from extracted frame items."""
+    if not frame_items:
+        return None
+    try:
+        from PIL import Image, ImageDraw, ImageOps
+    except ImportError:
+        return None
+
+    ws_abs = os.path.abspath(workspace)
+    out_abs = os.path.abspath(output_path)
+    parent = os.path.dirname(out_abs)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    # Detect orientation from first readable frame
+    tile_w, tile_h = 480, 270
+    for item in frame_items:
+        rel = str(item.get("rel_path") or "")
+        cand = os.path.join(ws_abs, rel) if rel else str(item.get("path") or "")
+        if cand and os.path.isfile(cand):
+            try:
+                with Image.open(cand) as probe_im:
+                    fw, fh = probe_im.size
+                if fh > fw:
+                    tile_w, tile_h = 320, 568
+                else:
+                    tile_w, tile_h = 480, 270
+                break
+            except Exception:
+                pass
+
+    cols = max(1, int(cols))
+    rows = max(1, math.ceil(len(frame_items) / cols))
+    pad_x = 12
+    pad_y = 12
+    header_h = 44
+    caption_h = 30
+    cell_h = tile_h + caption_h
+    sheet_w = cols * tile_w + (cols + 1) * pad_x
+    sheet_h = header_h + rows * cell_h + (rows + 1) * pad_y
+
+    sheet = Image.new("RGB", (sheet_w, sheet_h), (14, 16, 20))
+    draw = ImageDraw.Draw(sheet)
+    font_hdr = _load_contact_sheet_font(20)
+    font_cap = _load_contact_sheet_font(14)
+
+    draw.rectangle([0, 0, sheet_w, header_h], fill=(28, 32, 40))
+    draw.text(
+        (16, 10),
+        f"{title} — {len(frame_items)} frames ({rows}x{cols})",
+        fill=(245, 247, 250),
+        font=font_hdr,
+    )
+
+    for idx, item in enumerate(frame_items, 1):
+        r = (idx - 1) // cols
+        c = (idx - 1) % cols
+        x0 = pad_x + c * (tile_w + pad_x)
+        y0 = header_h + pad_y + r * (cell_h + pad_y)
+        rel = str(item.get("rel_path") or "")
+        fpath = os.path.join(ws_abs, rel) if rel else str(item.get("path") or "")
+        tile = None
+        if fpath and os.path.isfile(fpath):
+            try:
+                with Image.open(fpath) as raw_im:
+                    tile = ImageOps.pad(raw_im.convert("RGB"), (tile_w, tile_h), color=(14, 16, 20))
+            except Exception:
+                tile = None
+        if tile is None:
+            tile = Image.new("RGB", (tile_w, tile_h), (40, 24, 24))
+        sheet.paste(tile, (x0, y0))
+
+        draw.rectangle([x0, y0 + tile_h, x0 + tile_w, y0 + cell_h], fill=(24, 26, 32))
+        fname = str(item.get("filename") or os.path.basename(fpath))
+        ts = float(item.get("timestamp", 0.0))
+        cap = f"#{idx:02d}  {fname}  (t={ts:.1f}s)"
+        draw.text((x0 + 8, y0 + tile_h + 6), cap, fill=(235, 238, 242), font=font_cap)
+
+    tmp_jpg = f"{out_abs}.{os.getpid()}.tmp.jpg"
+    try:
+        sheet.save(tmp_jpg, format="JPEG", quality=88)
+        os.replace(tmp_jpg, out_abs)
+    finally:
+        if os.path.exists(tmp_jpg):
+            try:
+                os.remove(tmp_jpg)
+            except OSError:
+                pass
+
+    rel_posix = os.path.relpath(out_abs, ws_abs).replace("\\", "/")
+    return {
+        "filename": os.path.basename(out_abs),
+        "rel_path": rel_posix,
+        "sha256": sha256_file(out_abs),
+        "rows": rows,
+        "cols": cols,
+        "num_tiles": len(frame_items),
+        "width": sheet.width,
+        "height": sheet.height,
+    }
 
 
 def select_smart_timestamps(workspace: str, explicit_ts: str = "") -> list:
@@ -144,8 +276,24 @@ def main():
     with ThreadPoolExecutor(max_workers=min(4, max(1, len(tasks)))) as ex:
         manifest_items = list(ex.map(_extract_one, tasks))
 
+    cs_meta = build_contact_sheet(
+        manifest_items,
+        ws,
+        os.path.join(out_dir, "audit_contact_sheet.jpg"),
+        title="AICN Stage 1 Visual Audit Contact Sheet",
+        cols=4,
+    )
+    if cs_meta is not None:
+        print(
+            f"[CONTACT SHEET] {cs_meta['rel_path']} ({cs_meta['rows']}x{cs_meta['cols']}, "
+            f"{cs_meta['width']}x{cs_meta['height']})",
+            flush=True,
+        )
+
     manifest_path = os.path.join(ws, "data", "01_extracted_audit_manifest.json")
     payload = {"num_frames": len(manifest_items), "frames": manifest_items}
+    if cs_meta is not None:
+        payload["contact_sheet"] = cs_meta
     if ap is not None and hasattr(ap, "atomic_write_json"):
         ap.atomic_write_json(manifest_path, payload)
     else:
@@ -153,7 +301,7 @@ def main():
             json.dump(payload, f, indent=2)
 
     print(f"[DONE] Saved audit frame manifest ({len(manifest_items)} frames) to {manifest_path}", flush=True)
-    print("[NEXT] Inspect each frame in frames/audit/ using `read_file`, log visual context/names/homophones in 01_visual_audit_notes.md, then run verify_stage_1.py.", flush=True)
+    print("[NEXT] Inspect frames/audit/audit_contact_sheet.jpg (or individual frames) using `read_file`, log visual context/names/homophones in 01_visual_audit_notes.md, then run verify_stage_1.py.", flush=True)
 
 
 if __name__ == "__main__":

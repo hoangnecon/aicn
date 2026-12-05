@@ -38,7 +38,7 @@ Initialize a relocation-safe Series Hub (`workspace/<slug>/`), ingest immutable 
    Save raw episodes strictly into `workspace/<slug>/source_inbox/<batch>/epNN.mp4` (immutable; never edit raw files) and HD source poster into `workspace/<slug>/posters/official_poster_<slug>_zh.jpg` via `<aicn>/scripts/hg_tool.cjs` (includes automatic 3× per-episode exponential-backoff retry `--retries 3` on transient CDN/network failures), `<aicn>/scripts/dy_tool.py`, or `<aicn>/scripts/dd_tool.py`.
 
 4. **Initialize each ~10-episode internal working batch (`units/<batch>`) & adopt:**
-   Unit 1 automatically locks series-wide `target_resolution` in `series_config.json` (preserving any pre-configured `target_fps`), and subsequent units with mismatched resolutions auto-normalize to `target_resolution` at Stage 0:
+   Unit 1 automatically locks BOTH series-wide `target_resolution` and modal `target_fps` (`compute_modal_fps` across `00_episodes_manifest.json`, preserving exact `23.976`/`29.97` or integer lock) in `<hub>/config/series_config.json` (under `.series_config.lock`), and subsequent units with mismatched resolution or FPS auto-normalize cleanly at Stage 0 without overwriting the lock:
    ```bash
    $AICN_PY <aicn>/scripts/init_workspace.py \
      --episodes-dir <hub>/source_inbox/<batch> \

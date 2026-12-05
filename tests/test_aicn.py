@@ -904,6 +904,89 @@ class CLI(unittest.TestCase):
             rep_stale = json.loads(aud_stale.stdout)
             self.assertTrue(rep_stale["release"]["stale_merge"])
 
+    def test_run_series_produce_pipelines_render_concurrently_with_warm_batch_all(self):
+        import argparse
+        import threading
+        from unittest import mock
+
+        cg = aicn.cicd()
+        with tempfile.TemporaryDirectory() as td:
+            ws_root = os.path.join(td, "workspace")
+            hub = os.path.join(ws_root, "pipe-series")
+            subprocess.run([
+                sys.executable, SCRIPT, "init-series",
+                "--workspace-root", ws_root,
+                "--series-slug", "pipe-series", "--rights", "own",
+            ], check=True, stdout=subprocess.DEVNULL)
+
+            units = []
+            for name in ("unit_01", "unit_02"):
+                u = os.path.join(hub, "units", name)
+                for d in ("config", "data", ".cicd", "source", "media"):
+                    os.makedirs(os.path.join(u, d), exist_ok=True)
+                aicn.jdump(os.path.join(u, "config", "project_config.json"), {"slug": name})
+                aicn.jdump(os.path.join(u, "data", "00_video_profile.json"), {"duration": 10.0})
+                for s_idx in range(3):
+                    cg.write_gate_token(u, s_idx, f"s{s_idx}", [{"id": "ok", "weight": 100, "passed": True}], {}, [])
+                units.append(u)
+
+            u1, u2 = units
+            u1_render_started = threading.Event()
+            render_saw_u1_while_popen_alive = {"ok": False}
+            popen_finished = threading.Event()
+            rendered_units = []
+
+            class _FakeProc:
+                def __init__(self):
+                    def _stream():
+                        yield f"[AICN_UNIT_READY] {u1}\n"
+                        if not u1_render_started.wait(timeout=5.0):
+                            raise AssertionError("u1 render did not start concurrently while batch-all was running!")
+                        yield f"[AICN_UNIT_READY] {u2}\n"
+                        popen_finished.set()
+
+                    self.stdout = _stream()
+                    self.returncode = 0
+
+                def wait(self):
+                    return 0
+
+            def fake_subproc_run(cmd, check=True, env=None, **_kw):
+                cmd_s = [str(x) for x in cmd]
+                if "render" in cmd_s:
+                    u_arg = cmd_s[cmd_s.index("--unit") + 1]
+                    rendered_units.append(os.path.basename(u_arg))
+                    if os.path.normcase(os.path.abspath(u_arg)) == os.path.normcase(os.path.abspath(u1)):
+                        render_saw_u1_while_popen_alive["ok"] = not popen_finished.is_set()
+                        u1_render_started.set()
+                elif "composite_and_verify.py" in " ".join(cmd_s):
+                    u_arg = cmd_s[cmd_s.index("--workspace") + 1]
+                    aicn.jdump(os.path.join(u_arg, "data", "04_qa_frames_manifest.json"), {"frames": []})
+                return subprocess.CompletedProcess(cmd, 0)
+
+            orig_gate_status = aicn.gate_status
+
+            def fake_gate_status(ws):
+                gs = orig_gate_status(ws)
+                # Ensure final audio_todo failure check sees Stage 3 P after fake Popen finishes
+                if popen_finished.is_set():
+                    return gs[:3] + "P" + gs[4:]
+                return gs
+
+            args = argparse.Namespace(
+                hub=hub, phase="produce", units=None, asr_mode="auto",
+                codec=None, quality=None, brand_dir=None, dry_run=False,
+            )
+            with mock.patch.object(aicn.subprocess, "Popen", return_value=_FakeProc()), \
+                 mock.patch.object(aicn.subprocess, "run", side_effect=fake_subproc_run), \
+                 mock.patch.object(aicn, "gate_status", side_effect=fake_gate_status), \
+                 mock.patch.object(aicn, "cmd_plan", return_value=True):
+                aicn.cmd_run_series(args)
+
+            self.assertTrue(u1_render_started.is_set())
+            self.assertTrue(render_saw_u1_while_popen_alive["ok"])
+            self.assertEqual(set(rendered_units), {"unit_01", "unit_02"})
+
 
 if __name__ == "__main__":
     unittest.main()

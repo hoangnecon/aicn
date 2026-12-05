@@ -1,4 +1,4 @@
-# Incremental Build & Content-Addressed Cache Model (`v3.3.0`)
+# Incremental Build & Content-Addressed Cache Model (`v3.4.0`)
 
 ## 1. Zero-Path-Dependence Cache Architecture (`aicn_platform.py`)
 
@@ -17,10 +17,10 @@ All scripts import their cache key builders from `scripts/aicn_platform.py` (no 
 | Output | Granularity | Key Function & Exact Inputs | Store |
 |---|---|---|---|
 | **Demucs Stems** | unit source | `stems_key(src_sha, demucs_model="htdemucs", STEMS_VERSION="aicn-audio-1.0")[:24]` | `<global_cache>/stems/<key>/{vocals,accomp}.wav` (`PCM_16`, hardlinked/copied into unit) |
-| **Hardsub OCR** | unit source | `ocr_cache_key(src_sha, sample_fps=3.0, OCR_PIPELINE_VERSION="ocr-1.0")[:24]` | `<global_cache>/ocr_hardsub/<key>.json` (ROI + coalesced spans) |
+| **Hardsub OCR** | unit source | `ocr_cache_key(src_sha, sample_fps=3.0, OCR_PIPELINE_VERSION="ocr-1.1", extra={"roi":[y0,h]} or None)[:24]` | `<global_cache>/ocr_hardsub/<key>.json` (ROI + coalesced spans; hub `<hub>/config/subtitle_roi.json` avoids re-probing on Units `02..N`) |
 | **Waveform Features** | unit audio | `sha256(f"{WAVEFORM_CACHE_VERSION}\|{raw_sig}\|{voc_sig}")[:24]` (`wf-4.2`) | `<global_cache>/waveform/<key>.{json,npy}` (`voice_mask` + `merged_bursts`) |
 | **CAM++ Model** | shared model | Fixed canonical ONNX artifact (`models/campplus_zh_en.onnx`) | `<global_cache>/models/campplus_zh_en.onnx` (auto-downloaded atomically) |
-| **Stage 1 ASR** | unit source | `stage1_asr_key(src_sha, voc_sha, model, source_lang, ASR_PIPELINE_VERSION="asr-4.2", mode=..., ocr_version="ocr-1.0", diar_version="diar-1.0")[:24]` | `<global_cache>/asr/<key>.json` (also synced to `build_state.json["stage1_key"]`; `mode="auto"\|"ocr"` isolated from `"whisper"`) |
+| **Stage 1 ASR** | unit source | `stage1_asr_key(src_sha, voc_sha, model, source_lang, ASR_PIPELINE_VERSION="asr-4.2", mode=..., ocr_version="ocr-1.1", diar_version="diar-1.0", roi=...)[:24]` | `<global_cache>/asr/<key>.json` (also synced to `build_state.json["stage1_key"]`; `mode="auto"\|"ocr"` isolated from `"whisper"` & `--roi`) |
 | **Raw VieNeu TTS** | utterance | `tts_sent_key(text, voice, TTS_ENGINE_TAG="vieneu-v3-turbo-48k", temperature=0.8, top_k=25)` (64 hex) | `<global_cache>/tts_sent/<key>.wav` (`PCM_16`, 48 kHz) |
 | **Rubberband Stretch** | utterance + tempo | `rb_stretch_key(raw_wav_sha, round(tempo, 3), RB_STRETCH_VERSION="rb3-f-3.0")[:24]` | `<global_cache>/rb_stretch/<key>.wav` (`PCM_16`, 48 kHz) |
 | **Watermark Strip** | brand + resolution | `wm_overlay_key(width, height, tl_sha, tr_sha, scale, pos)[:24]` | `<global_cache>/wm_overlay/<key>.png` (pre-composited tight top-band RGBA) |
@@ -35,7 +35,7 @@ All scripts import their cache key builders from `scripts/aicn_platform.py` (no 
   - `demucs` (`htdemucs`): `1024 MB` (2 slots)
   - `vieneu` (`v3 Turbo` CUDA `infer_batch`): `1024 MB` (2 slots)
   - On a 6 GB RTX 2060 (10 slots), `whisper(5) + demucs(2) + vieneu(2) = 9 <= 10` run concurrently without OOM. Process crashes release OS locks immediately. Parent→child lock ownership propagates via `AICN_HELD_GPU_SLOTS`.
-- **Warm Multi-Unit Model Loading & Concurrent `Demucs || OCR`:** In `run-series --phase prep` (`--asr-mode auto`, default), `batch-separate` (GPU Demucs) and `batch-ocr` (CPU-capped RapidOCR `<= 4` workers × `2` threads + NVDEC) run **concurrently**, pre-warming `<global_cache>/ocr_hardsub/` before `run_asr_and_scan.py --units --mode auto` executes OCR-first + lazy Micro-Whisper gap fallback (or `BatchedInferencePipeline` with VRAM-scaled `batch_size` `4|8|16` when `has_hardsub=False`) + sequential CAM++ `series_speaker_bank.json`. `--phase produce` runs `batch-all` so VieNeu stays loaded in GPU memory across all units.
+- **Warm Multi-Unit Model Loading & Pipelined Execution:** In `run-series --phase prep` (`--asr-mode auto`, default), `batch-separate` (GPU Demucs) and `batch-ocr` (CPU-capped RapidOCR `<= 4` workers × `2` threads + NVDEC, reusing hub `subtitle_roi.json` in `0.0s` after Unit 1) run **concurrently**, pre-warming `<global_cache>/ocr_hardsub/` before `run_asr_and_scan.py --units --mode auto` executes OCR-first + lazy Micro-Whisper gap fallback (or `BatchedInferencePipeline` with VRAM-scaled `batch_size` `4|8|16` when `has_hardsub=False`) + sequential CAM++ `series_speaker_bank.json`. In `--phase produce`, `batch-all` holds ONE warm VieNeu CUDA session (`warm_tts_context()`) across all units while streaming `[AICN_UNIT_READY]` markers so `run-series` immediately dispatches NVENC `render + verify-render + qa-extract` in the background concurrently with Unit `k+1` synthesis.
 - **Lock-free Parallel Hardware Render:** NVENC / VideoToolbox Stage 4 renders and 4-worker Stage 5 QA extraction never acquire `gpu_slot` (`AICN_MAX_RENDER_JOBS=2` default).
 
 ---

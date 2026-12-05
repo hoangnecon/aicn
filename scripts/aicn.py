@@ -547,15 +547,17 @@ def stage1_key(ws, model=None, source_lang=None, mode=None):
     src = os.path.join(ws, "source", "master_source.mp4")
     voc = os.path.join(ws, "media", "stems", "vocals.wav")
     det_model, det_lang = _resolve_unit_asr_meta(ws)
+    asr_cache = jload(os.path.join(ws, ".cache", "stage1_asr_cache.json"), {}) or {}
     if mode is None:
-        asr_cache = jload(os.path.join(ws, ".cache", "stage1_asr_cache.json"), {}) or {}
         mode = asr_cache.get("mode")
+    roi = asr_cache.get("roi")
     return ap.stage1_asr_key(
         ap.content_sha256(src),
         ap.content_sha256(voc),
         model or det_model,
         source_lang or det_lang,
         mode=mode,
+        roi=roi,
     )
 
 
@@ -1217,8 +1219,10 @@ def cmd_run_series(a):
     t_all = time.time()
     if a.phase == "prep":
         asr_mode = getattr(a, "asr_mode", "auto") or "auto"
+        roi_arg = getattr(a, "roi", None)
         todo = [u for u in units if len(gate_status(u)) >= 2 and gate_status(u)[0] == "P" and gate_status(u)[1] != "P"]
-        print(f"[run-series] phase=prep hub={os.path.basename(hub)} batches={len(todo)}/{len(units)} asr_mode={asr_mode} dry_run={a.dry_run}", flush=True)
+        roi_msg = f" roi={roi_arg}" if roi_arg else ""
+        print(f"[run-series] phase=prep hub={os.path.basename(hub)} batches={len(todo)}/{len(units)} asr_mode={asr_mode}{roi_msg} dry_run={a.dry_run}", flush=True)
         if todo:
             unit_arg = ",".join(todo)
             sep_cmd = [py, audio_py, "batch-separate", "--units", unit_arg]
@@ -1233,8 +1237,11 @@ def cmd_run_series(a):
                     for u in todo:
                         src = os.path.join(u, "source", "master_source.mp4")
                         try:
+                            ocr_cmd = [py, ocr_py, "--video", src, "--workspace", u]
+                            if roi_arg:
+                                ocr_cmd += ["--roi", roi_arg]
                             res = subprocess.run(
-                                [py, ocr_py, "--video", src, "--workspace", u],
+                                ocr_cmd,
                                 check=False,
                                 env=ap.child_env_with_held_locks(),
                             )
@@ -1256,9 +1263,12 @@ def cmd_run_series(a):
             else:
                 _run(f"batch-separate({len(todo)})[{demucs_tag}]", sep_cmd)
 
+            asr_cmd = [py, os.path.join(s1_dir, "run_asr_and_scan.py"), "--units", unit_arg, "--mode", asr_mode, "--skip-waveform"]
+            if roi_arg:
+                asr_cmd += ["--roi", roi_arg]
             _run(
                 f"batch-asr({len(todo)})[{asr_tag}]",
-                [py, os.path.join(s1_dir, "run_asr_and_scan.py"), "--units", unit_arg, "--mode", asr_mode, "--skip-waveform"],
+                asr_cmd,
             )
 
             def _prep_cpu(u):
@@ -1291,31 +1301,9 @@ def cmd_run_series(a):
     if a.brand_dir:
         render_flags += ["--brand-dir", os.path.abspath(a.brand_dir)]
 
-    audio_todo = [u for u in todo if gate_status(u)[3] != "P"]
-    audio_rc = 0
-    if audio_todo:
-        audio_rc = _run(
-            f"batch-all({len(audio_todo)})",
-            [py, audio_py, "batch-all", "--units", ",".join(audio_todo)],
-            check=False,
-        )
-
     def _render_is_dirty(u):
         p_args = argparse.Namespace(unit=u, codec=a.codec, quality=a.quality, brand_dir=a.brand_dir)
         return bool(cmd_plan(p_args, quiet=True))
-
-    if a.dry_run:
-        render_todo = list(todo)
-    else:
-        render_todo = [
-            u for u in todo
-            if gate_status(u)[3] == "P"
-            and (
-                gate_status(u)[4] != "P"
-                or _render_is_dirty(u)
-                or not os.path.exists(os.path.join(u, "data", "04_qa_frames_manifest.json"))
-            )
-        ]
 
     def _produce_render(u):
         bn = os.path.basename(u)
@@ -1334,11 +1322,80 @@ def cmd_run_series(a):
                                       "--import-existing-mp4", stg, "--qa-timestamps", ts])
         return bn
 
-    max_render = max(1, int(os.environ.get("AICN_MAX_RENDER_JOBS", "2") or "2"))
+    audio_todo = [u for u in todo if gate_status(u)[3] != "P"]
+    audio_rc = 0
     done = []
-    if render_todo:
-        with ThreadPoolExecutor(max_workers=min(max_render, len(render_todo))) as ex:
-            done = list(ex.map(_produce_render, render_todo))
+    max_render = max(1, int(os.environ.get("AICN_MAX_RENDER_JOBS", "2") or "2"))
+
+    if a.dry_run:
+        if audio_todo:
+            audio_rc = _run(
+                f"batch-all({len(audio_todo)})",
+                [py, audio_py, "batch-all", "--units", ",".join(audio_todo)],
+                check=False,
+            )
+        if todo:
+            with ThreadPoolExecutor(max_workers=min(max_render, len(todo))) as ex:
+                done = list(ex.map(_produce_render, todo))
+    else:
+        submitted_renders = set()
+        render_futures = []
+        with ThreadPoolExecutor(max_workers=max_render) as render_ex:
+            def _maybe_submit_render(u, force_ready=False):
+                u_abs = os.path.abspath(u)
+                u_norm = os.path.normcase(u_abs)
+                if u_norm in submitted_renders:
+                    return
+                gs = gate_status(u_abs)
+                s3_ok = force_ready or (len(gs) >= 4 and gs[3] == "P")
+                if not s3_ok:
+                    return
+                if (
+                    len(gs) >= 6 and (
+                        gs[4] != "P"
+                        or _render_is_dirty(u_abs)
+                        or not os.path.exists(os.path.join(u_abs, "data", "04_qa_frames_manifest.json"))
+                    )
+                ):
+                    submitted_renders.add(u_norm)
+                    render_futures.append(render_ex.submit(_produce_render, u_abs))
+
+            for u in todo:
+                if gate_status(u)[3] == "P":
+                    _maybe_submit_render(u)
+
+            if audio_todo:
+                tag = f"batch-all({len(audio_todo)})"
+                t0_a = time.time()
+                print(f"[run-series] START {tag}", flush=True)
+                env_unbuf = ap.child_env_with_held_locks()
+                env_unbuf["PYTHONUNBUFFERED"] = "1"
+                proc = subprocess.Popen(
+                    [py, audio_py, "batch-all", "--units", ",".join(audio_todo)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    env=env_unbuf,
+                )
+                assert proc.stdout is not None
+                todo_by_norm = {os.path.normcase(os.path.abspath(u)): os.path.abspath(u) for u in todo}
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip("\r\n")
+                    print(line, flush=True)
+                    if line.startswith("[AICN_UNIT_READY] "):
+                        ready_u = line[len("[AICN_UNIT_READY] "):].strip()
+                        canon_u = todo_by_norm.get(os.path.normcase(os.path.abspath(ready_u)))
+                        if canon_u:
+                            _maybe_submit_render(canon_u, force_ready=True)
+                audio_rc = proc.wait()
+                print(f"[run-series] DONE  {tag} ({time.time() - t0_a:.1f}s, rc={audio_rc})", flush=True)
+                for u in audio_todo:
+                    _maybe_submit_render(u)
+
+            done = [fut.result() for fut in render_futures]
 
     failed_audio = [] if a.dry_run else [os.path.basename(u) for u in audio_todo if gate_status(u)[3] != "P"]
     print(f"[run-series] produce finished {len(done)} render batch(es) in {(time.time() - t_all) / 60:.1f} min.", flush=True)
@@ -2166,6 +2223,7 @@ def main():
     p.add_argument("--phase", choices=["prep", "produce"], required=True)
     p.add_argument("--units", default=None, help="comma-separated unit names to stream (e.g. unit_01_ep01_10,unit_02_ep11_20)")
     p.add_argument("--asr-mode", choices=["auto", "ocr", "whisper"], default="auto", help="Stage 1 extraction mode (default: auto)")
+    p.add_argument("--roi", default=None, help="Manual hardsub ROI override 'y0,h' (e.g. 1280,156)")
     p.add_argument("--codec", choices=list(ENCODE_PRESETS), default=None)
     p.add_argument("--quality", type=int, default=None)
     p.add_argument("--brand-dir", default=None)

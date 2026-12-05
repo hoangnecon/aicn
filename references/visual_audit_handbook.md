@@ -1,12 +1,13 @@
-# Visual Keyframe Audit & ASR Disambiguation Handbook (`v3.3.0`)
+# Visual Keyframe Audit & ASR Disambiguation Handbook (`v3.4.0`)
 
-In `v3.3.0`, Stage 1 (`run_asr_and_scan.py --mode auto`) automatically extracts on-screen Chinese dialogue via **Hardsub OCR (`ocr_hardsub.py`, `ocr-1.0`)** whenever centered bottom hardsubs are present (preserving exact characters such as `麦乳精`, `枣儿`, `蛋徒儿`, `黄爷爷` instead of phonetic Whisper homophones), tags utterances with cross-unit **CAM++ `speaker_cluster` IDs (`speaker_diar.py`, `diar-1.0`)**, and renders two high-leverage visual inspection sheets:
+In `v3.4.0`, Stage 1 (`run_asr_and_scan.py --mode auto`) automatically extracts on-screen Chinese dialogue via **Hardsub OCR v1.1 (`ocr_hardsub.py`, `ocr-1.1`)** whenever centered bottom hardsubs are present (bottom-45% ROI calibration, static disclaimer/watermark auto-exclusion with `>= 6px` clearance, hub-level `subtitle_roi.json` `0.0s` cross-unit reuse, `--roi y0,h` override, and defensive `strip_static_disclaimer_text()` filtering), tags utterances with cross-unit **CAM++ `speaker_cluster` IDs (`speaker_diar.py`, `diar-1.0`)**, and renders three high-leverage visual inspection sheets:
+- `frames/audit/roi_calibration.jpg`: **2×2 ROI calibration proof** showing `y_scan0`, **GREEN** locked dialogue ROI, and **RED** excluded static disclaimers/watermarks (always inspect alongside `audit_contact_sheet.jpg`; pass `--roi y0,h` if a custom crop is ever needed).
 - `frames/audit/audit_contact_sheet.jpg`: orientation-aware **`3x4` labeled contact sheet** covering all 12 audit keyframes in **1 `read_file` call** (`12×` fewer image reads; SHA-256 verified by `verify_stage_1.py` while remaining 100% backward compatible with individual `frames/audit/frame_XXXXs.jpg` zoom-ins).
 - `frames/audit/speaker_portraits.jpg`: 2–3 cleanest well-spaced frames per `SPK_xx` cluster so agents can map `SPK_01`, `SPK_02`, ... cleanly to character names and pronouns in `config/series_bible.json` (and `config/series_speaker_bank.json`).
 
 ---
 
-## 1. Visual Layers to Inspect in `audit_contact_sheet.jpg` & `speaker_portraits.jpg`
+## 1. Visual Layers to Inspect in `roi_calibration.jpg`, `audit_contact_sheet.jpg` & `speaker_portraits.jpg`
 
 Inspect `frames/audit/audit_contact_sheet.jpg` and `frames/audit/speaker_portraits.jpg` via `read_file` first (opening individual `frames/audit/frame_XXXXs.jpg` only when zooming in on dense text or anomalies):
 

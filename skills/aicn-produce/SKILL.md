@@ -6,7 +6,7 @@ description: Use when synthesizing Vietnamese dub audio with VieNeu CUDA, mixing
 # Producing Audio, Watermark Render & Full-Series Release (`/aicn-produce`)
 
 ## Overview
-Execute **Stage 3 → Stage 6** using VRAM-pooled warm CUDA batching (`VieNeu v3 Turbo` `infer_batch(16)`), indivisible utterance pacing (`rubberband` R3), single-STFT `follow_hold` vocal-carved mixing (`-14 LUFS` with automatic loud-vocal `compute_safe_dub_gain_db` clamping preserving `original_present >= -6.0 dB`), lock-free hardware rendering (`h264_nvenc`/`hevc_nvenc` `overlay_cuda` or `videotoolbox`), `3x4` `qa_contact_sheet.jpg` visual Stage 5 QA, and full-series stream-copy release (`merge-series` + `brand-poster`).
+Execute **Stage 3 → Stage 6** using pipelined single-warm-CUDA batching (`warm_tts_context()` holds ONE `VieNeu v3 Turbo` `infer_batch(16)` session across all units while `batch-all` streams `[AICN_UNIT_READY]` markers concurrently into NVENC watermark render & QA extraction, with bounded `AICN_AUDIO_MIX_WORKERS=2` and explicit `gc.collect()` low-peak-RAM hygiene), indivisible utterance pacing (`rubberband` R3), single-STFT `follow_hold` vocal-carved mixing (`-14 LUFS` with automatic loud-vocal `compute_safe_dub_gain_db` clamping preserving `original_present >= -6.0 dB`), `3x4` `qa_contact_sheet.jpg` visual Stage 5 QA, and full-series stream-copy release (`merge-series` + `brand-poster`).
 
 - `<aicn>`: `$AICN_HOME` if set, else `~/.gemini/config/plugins/aicn` (`../..` from this skill).
 - `$AICN_PY`: `C:\Work\Tools\VieNeu-TTS\.venv\Scripts\python.exe` (Windows) or `/Users/Shared/Tools/VieNeu-TTS/.venv/bin/python` (macOS).
@@ -14,8 +14,8 @@ Execute **Stage 3 → Stage 6** using VRAM-pooled warm CUDA batching (`VieNeu v3
 
 ## Mandatory Recipe
 
-1. **Run warm batch audio + hardware watermark render + QA frame extraction (Stages 3–5A):**
-   Stream units as soon as they pass Stage 2 (`PPP---`) without waiting for all batches:
+1. **Run pipelined single-warm-VieNeu audio + concurrent hardware watermark render + QA frame extraction (Stages 3–5A):**
+   Stream units as soon as they pass Stage 2 (`PPP---`); `batch-all` keeps ONE warm VieNeu CUDA session and emits `[AICN_UNIT_READY]` per unit so `run-series` starts NVENC `render + verify-render + qa-extract` in parallel while VieNeu synthesizes the next unit:
    ```bash
    $AICN_PY <aicn>/scripts/aicn.py run-series \
      --hub <hub> \

@@ -19,6 +19,7 @@ import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 import numpy as np
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -72,10 +73,13 @@ def _stage1_asr_key(
     model_size: str,
     source_lang: str,
     mode: str | None = None,
+    roi: tuple[int, int] | list[int] | None = None,
 ) -> str:
     if ap is not None and hasattr(ap, "stage1_asr_key"):
-        return ap.stage1_asr_key(vid_sha, voc_sha, model_size, source_lang, ASR_PIPELINE_VERSION, mode=mode)
-    payload_dict = {
+        return ap.stage1_asr_key(
+            vid_sha, voc_sha, model_size, source_lang, ASR_PIPELINE_VERSION, mode=mode, roi=roi
+        )
+    payload_dict: dict[str, Any] = {
         "v": ASR_PIPELINE_VERSION,
         "src": vid_sha,
         "voc": voc_sha,
@@ -84,8 +88,10 @@ def _stage1_asr_key(
     }
     if mode in ("auto", "ocr"):
         payload_dict["mode"] = mode
-        payload_dict["ocr_v"] = getattr(ap, "OCR_PIPELINE_VERSION", "ocr-1.0")
+        payload_dict["ocr_v"] = getattr(ap, "OCR_PIPELINE_VERSION", "ocr-1.1")
         payload_dict["diar_v"] = getattr(ap, "DIAR_PIPELINE_VERSION", "diar-1.0")
+        if roi is not None:
+            payload_dict["roi"] = [int(roi[0]), int(roi[1])]
     payload = json.dumps(
         payload_dict,
         sort_keys=True,
@@ -1256,12 +1262,23 @@ def vocal_gate_ocr_spans(
     voice_mask: np.ndarray,
     voc_audio: np.ndarray,
     sr: int = 16000,
+    extra_static_texts: list[str] | None = None,
 ) -> tuple[list[dict], list[dict]]:
-    """Filter out silent OCR title/caption overlays using acoustic voice_mask + vocal RMS."""
+    """Filter out static disclaimers and silent OCR title/caption overlays using acoustic voice_mask + vocal RMS."""
+    try:
+        from ocr_hardsub import strip_static_disclaimer_text
+    except Exception:
+        strip_static_disclaimer_text = None  # type: ignore[assignment]
+
     n_hops = len(voice_mask)
     kept: list[dict] = []
     dropped_silent: list[dict] = []
     for s in ocr_spans:
+        txt = str(s.get("text", "")).strip()
+        if strip_static_disclaimer_text is not None:
+            txt = strip_static_disclaimer_text(txt, extra_static_texts=extra_static_texts)
+        if not txt:
+            continue
         st, et = float(s["start"]), float(s["end"])
         a0 = max(0, int((st - 0.25) / 0.05))
         a1 = min(n_hops - 1, int((et + 0.25) / 0.05))
@@ -1274,12 +1291,12 @@ def vocal_gate_ocr_spans(
                 "id": s.get("id", len(kept) + 1),
                 "start": st,
                 "end": et,
-                "text": s["text"],
+                "text": txt,
                 "ocr_score": s.get("score"),
                 "source": "ocr_hardsub",
             })
         else:
-            dropped_silent.append({**s, "vhops": vhops, "rms": round(rms, 4)})
+            dropped_silent.append({**s, "text": txt, "vhops": vhops, "rms": round(rms, 4)})
     return kept, dropped_silent
 
 
@@ -1786,26 +1803,25 @@ def _save_unit_stage1_outputs(
 ) -> None:
     _atomic_write_json(job["asr_json"], segs_saved)
     _atomic_write_json(job["p2b_json"], p2b_saved)
-    _atomic_write_json(job["asr_cache_p"], {
+    cache_meta = {
         "key": job["asr_key"],
         "version": ASR_PIPELINE_VERSION,
         "model": model_size,
         "source_lang": job["source_lang"],
         "mode": mode,
         "effective_mode": effective_mode,
-    })
+    }
+    if job.get("roi") is not None:
+        cache_meta["roi"] = list(job["roi"])
+    _atomic_write_json(job["asr_cache_p"], cache_meta)
     _sync_build_state_stage1_key(job["ws"], job["asr_key"])
     try:
-        _atomic_write_json(job["global_asr_p"], {
-            "key": job["asr_key"],
-            "version": ASR_PIPELINE_VERSION,
-            "model": model_size,
-            "source_lang": job["source_lang"],
-            "mode": mode,
-            "effective_mode": effective_mode,
+        global_payload = {
+            **cache_meta,
             "segments": segs_saved,
             "pass2b_report": p2b_saved,
-        })
+        }
+        _atomic_write_json(job["global_asr_p"], global_payload)
     except Exception:
         pass
 
@@ -1873,6 +1889,7 @@ def _run_hybrid_todo_batch(
     ocr_device: str,
     enable_diar: bool,
     diar_thresh: float,
+    roi_override: tuple[int, int] | list[int] | str | None = None,
 ) -> None:
     """Run OCR-primary + lazy Micro-Whisper gap fallback + Batched Whisper fallback + sequential CAM++ diarization."""
     try:
@@ -1886,9 +1903,10 @@ def _run_hybrid_todo_batch(
         bn = os.path.basename(ws)
         if ocr_hardsub is not None:
             try:
-                ocr_res = ocr_hardsub.run_hardsub_ocr(
-                    job["video_path"], workspace=ws, ocr_device=ocr_device
-                )
+                ocr_kwargs: dict[str, Any] = {"workspace": ws, "ocr_device": ocr_device}
+                if roi_override is not None:
+                    ocr_kwargs["roi_override"] = roi_override
+                ocr_res = ocr_hardsub.run_hardsub_ocr(job["video_path"], **ocr_kwargs)
             except Exception as exc:
                 print(f"[OCR] {bn}: hardsub OCR failed ({exc}); falling back to Whisper", flush=True)
                 ocr_res = {"has_hardsub": False, "spans": []}
@@ -1898,7 +1916,15 @@ def _run_hybrid_todo_batch(
         if ocr_res.get("has_hardsub") and ocr_res.get("spans"):
             raw_audio, voc_audio, pass1_audio = _decode_unit_audio(job["video_path"], job["vocals_path"])
             voice_mask, merged_bursts = _compute_unit_voice_mask_and_bursts(voc_audio, raw_audio, sr=16000)
-            vocal_ocr, dropped_silent = vocal_gate_ocr_spans(ocr_res["spans"], voice_mask, voc_audio, sr=16000)
+            extra_static_texts = [
+                str(sb.get("text", "")).strip()
+                for sb in ((ocr_res.get("roi") or {}).get("static_excluded_bands") or [])
+                if str(sb.get("text", "")).strip()
+            ]
+            vocal_ocr, dropped_silent = vocal_gate_ocr_spans(
+                ocr_res["spans"], voice_mask, voc_audio, sr=16000,
+                extra_static_texts=extra_static_texts or None,
+            )
             if vocal_ocr:
                 snapped = snap_and_split_segments(vocal_ocr, voice_mask)
                 gaps = find_hybrid_micro_whisper_gaps(snapped, voice_mask, merged_bursts)
@@ -2037,6 +2063,7 @@ def run_units_asr_batch(
     ocr_device: str = "auto",
     enable_diar: bool = True,
     diar_thresh: float = 0.55,
+    roi: tuple[int, int] | list[int] | str | None = None,
 ) -> None:
     """
     Process 1..N units cleanly:
@@ -2047,6 +2074,10 @@ def run_units_asr_batch(
     """
     model_size = cli_model or os.environ.get("AICN_WHISPER_MODEL", "large-v3")
     eff_mode = (mode or "auto").strip().lower()
+    roi_ov: tuple[int, int] | None = None
+    if roi is not None and roi != "":
+        from ocr_hardsub import parse_roi_arg
+        roi_ov = parse_roi_arg(roi)
     todo = []
     all_workspaces = []
 
@@ -2066,7 +2097,7 @@ def run_units_asr_batch(
         source_lang = resolve_source_language(ws, cli_source_lang)
         vid_sha = _fast_file_sig(video_path)
         voc_sha = _fast_file_sig(vocals_path)
-        asr_key = _stage1_asr_key(vid_sha, voc_sha, model_size, source_lang, mode=eff_mode)
+        asr_key = _stage1_asr_key(vid_sha, voc_sha, model_size, source_lang, mode=eff_mode, roi=roi_ov)
 
         asr_cache_p = os.path.join(ws, ".cache", "stage1_asr_cache.json")
         global_asr_p = _global_asr_cache_path(ws, asr_key)
@@ -2088,14 +2119,19 @@ def run_units_asr_batch(
             _atomic_write_json(asr_json, g_payload["segments"])
             if "pass2b_report" in g_payload:
                 _atomic_write_json(p2b_json, g_payload["pass2b_report"])
-            _atomic_write_json(asr_cache_p, {
+            cache_meta = {
                 "key": asr_key,
                 "version": ASR_PIPELINE_VERSION,
                 "model": model_size,
                 "source_lang": source_lang,
                 "mode": g_payload.get("mode", eff_mode),
                 "effective_mode": g_payload.get("effective_mode", eff_mode),
-            })
+            }
+            if roi_ov is not None:
+                cache_meta["roi"] = list(roi_ov)
+            elif g_payload.get("roi") is not None:
+                cache_meta["roi"] = g_payload.get("roi")
+            _atomic_write_json(asr_cache_p, cache_meta)
             _sync_build_state_stage1_key(ws, asr_key)
             print(
                 f"[CACHE] {os.path.basename(ws)}: Stage 1 global SHA-256 ASR hit ({asr_key[:12]}) -> "
@@ -2113,6 +2149,7 @@ def run_units_asr_batch(
                 "global_asr_p": global_asr_p,
                 "asr_key": asr_key,
                 "source_lang": source_lang,
+                "roi": list(roi_ov) if roi_ov is not None else None,
             })
 
     if todo:
@@ -2124,6 +2161,7 @@ def run_units_asr_batch(
                 ocr_device=ocr_device,
                 enable_diar=enable_diar,
                 diar_thresh=diar_thresh,
+                roi_override=roi_ov,
             )
         else:
             n_workers = _resolve_asr_workers(len(todo), cli_workers=workers)
@@ -2174,6 +2212,7 @@ def main():
     parser.add_argument("--model", default=None, help="Whisper model size (default: AICN_WHISPER_MODEL or 'large-v3').")
     parser.add_argument("--mode", choices=["auto", "ocr", "whisper"], default="auto", help="Stage 1 mode (default: auto)")
     parser.add_argument("--ocr-device", choices=["auto", "cpu", "cuda"], default="auto", help="RapidOCR device (default: auto)")
+    parser.add_argument("--roi", default=None, help="Manual hardsub ROI override 'y0,h' (e.g. 1280,156)")
     parser.add_argument("--no-diar", action="store_true", help="Disable CAM++ speaker diarization")
     parser.add_argument("--diar-thresh", type=float, default=0.55, help="CAM++ speaker clustering cosine distance threshold")
     parser.add_argument("--skip-asr", action="store_true", help="Skip Whisper ASR if 01_asr_raw_segments.json already exists.")
@@ -2203,6 +2242,7 @@ def main():
         ocr_device=args.ocr_device,
         enable_diar=not args.no_diar,
         diar_thresh=args.diar_thresh,
+        roi=args.roi,
     )
 
 

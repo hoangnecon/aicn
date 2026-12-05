@@ -1,11 +1,14 @@
 """Unit tests for the 4 P0 Bottleneck Fixes (v3.3.0)."""
 
+import gc
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -88,6 +91,141 @@ class TestInitWorkspaceTargetResolution(unittest.TestCase):
             scfg2 = json.loads((hub / "config" / "series_config.json").read_text(encoding="utf-8"))
             self.assertEqual(scfg2["target_resolution"], [480, 270])
             self.assertEqual(scfg2["target_fps"], 24)
+
+    def test_unit1_locks_modal_target_fps_and_unit2_normalizes_fps(self):
+        # Direct unit tests on compute_modal_fps
+        self.assertEqual(iw.compute_modal_fps([{"fps": 24.0}, {"fps": 24.0}, {"fps": 25.0}], fallback_fps=25.0), 24)
+        self.assertEqual(iw.compute_modal_fps([{"fps": 24.0}, {"fps": 25.0}], fallback_fps=25.0), 25)
+        self.assertAlmostEqual(iw.compute_modal_fps([{"fps": 23.976}], fallback_fps=23.976), 23.976, places=3)
+
+        with tempfile.TemporaryDirectory() as td:
+            ws_root = Path(td) / "workspace"
+            hub = ws_root / "fps-series"
+            (hub / "config").mkdir(parents=True)
+            (hub / "config" / "series_config.json").write_text(
+                json.dumps({"series_slug": "fps-series", "voice": "Trúc Ly"}),
+                encoding="utf-8",
+            )
+
+            ep_dir = Path(td) / "u1_eps"
+            ep_dir.mkdir()
+            _make_video(ep_dir / "ep01.mp4", width=320, height=240, dur_s=1.5, fps=24)
+            _make_video(ep_dir / "ep02.mp4", width=320, height=240, dur_s=1.5, fps=24)
+            _make_video(ep_dir / "ep03.mp4", width=320, height=240, dur_s=1.5, fps=25)
+
+            r1 = subprocess.run([
+                sys.executable, os.path.join(SCRIPTS, "init_workspace.py"),
+                "--workspace-root", str(ws_root),
+                "--series-slug", "fps-series",
+                "--unit-slug", "unit_01",
+                "--topology", "series_episodic",
+                "--episodes-dir", str(ep_dir),
+            ], capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertIn("Locked series-wide target_resolution=[320, 240]", r1.stdout)
+            self.assertIn("Locked series-wide target_fps=24", r1.stdout)
+
+            scfg1 = json.loads((hub / "config" / "series_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(scfg1["target_fps"], 24)
+            self.assertEqual(scfg1["target_resolution"], [320, 240])
+            self.assertEqual(scfg1["voice"], "Trúc Ly")
+
+            # Unit 2 with 25fps -> automatically normalized at Stage 0 to 24fps without overwriting lock
+            v2 = Path(td) / "u2_25fps.mp4"
+            _make_video(v2, width=320, height=240, dur_s=1.5, fps=25)
+            r2 = subprocess.run([
+                sys.executable, os.path.join(SCRIPTS, "init_workspace.py"),
+                "--workspace-root", str(ws_root),
+                "--series-slug", "fps-series",
+                "--unit-slug", "unit_02",
+                "--topology", "series_episodic",
+                "--video", str(v2),
+            ], capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            prof2 = json.loads((hub / "units" / "unit_02" / "data" / "00_video_profile.json").read_text(encoding="utf-8"))
+            self.assertAlmostEqual(prof2["r_fps"], 24.0, delta=0.1)
+
+            scfg2 = json.loads((hub / "config" / "series_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(scfg2["target_fps"], 24)
+
+
+class TestWarmSingleVieNeuAndGcHygiene(unittest.TestCase):
+    def test_batch_all_initializes_vieneu_once_emits_ready_markers_and_runs_gc(self):
+        sr = aa.SR
+        init_calls = []
+
+        class _FakeWarmTTS:
+            def infer_batch(self, texts, voice, temperature, top_k, batch_size):
+                return [np.full(int(0.4 * sr), 0.1, dtype=np.float32) for _ in texts]
+
+        def fake_tts_init(threads=0, device="auto", max_batch_size=16):
+            init_calls.append((device, max_batch_size))
+            aa._TTS = _FakeWarmTTS()
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = Path(td) / "gcache"
+            units = []
+            for idx in range(1, 4):
+                u = Path(td) / f"unit_0{idx}"
+                for sub in ("data", "config", "media/stems", "media/audio"):
+                    (u / sub).mkdir(parents=True, exist_ok=True)
+                (u / "data" / "00_video_profile.json").write_text(
+                    json.dumps({"duration": 4.0, "localization_mode": "voice_dub"}),
+                    encoding="utf-8",
+                )
+                (u / "data" / "02_bilingual_script.json").write_text(
+                    json.dumps([
+                        {"id": 0, "start": 0.2, "end": 1.5, "speaker": "F1", "zh_text": f"你好{idx}", "sub_text": f"Xin chào {idx}.", "tts_text": f"Xin chào {idx}."}
+                    ], ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                units.append(str(u))
+
+            orig_tts = aa._TTS
+            aa._TTS = None
+            buf = io.StringIO()
+            try:
+                with mock.patch.dict(os.environ, {"AICN_CACHE_DIR": str(cache_dir), "AICN_SKIP_VRAM_PROBE": "1"}), \
+                     mock.patch.object(aa, "_tts_cuda_available", return_value=True), \
+                     mock.patch.object(aa, "_tts_init", side_effect=fake_tts_init), \
+                     mock.patch.object(aa, "batch_separate", return_value=None), \
+                     mock.patch.object(aa, "cmd_mix", return_value=None), \
+                     mock.patch.object(aa, "cmd_master", return_value=None), \
+                     mock.patch.object(aa, "cmd_verify", return_value=None), \
+                     mock.patch.object(aa.gc, "collect", wraps=gc.collect) as gc_spy, \
+                     redirect_stdout(buf):
+                    aa.cmd_batch_all(units)
+            finally:
+                aa._TTS = orig_tts
+
+            out = buf.getvalue()
+            self.assertEqual(len(init_calls), 1)
+            self.assertEqual(init_calls[0][0], "cuda")
+            for u in units:
+                self.assertIn(f"{aa.UNIT_READY_MARKER} {os.path.abspath(u)}", out)
+            self.assertIsNone(aa._TTS)
+            self.assertGreaterEqual(gc_spy.call_count, 4)
+
+    def test_cmd_master_calls_gc_collect(self):
+        sr = aa.SR
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "unit_mst"
+            for sub in ("data", "media/audio"):
+                (ws / sub).mkdir(parents=True, exist_ok=True)
+            (ws / "data" / "00_video_profile.json").write_text(
+                json.dumps({"duration": 1.0, "localization_mode": "voice_dub"}),
+                encoding="utf-8",
+            )
+            t = np.arange(sr, dtype=np.float32) / sr
+            stereo = np.stack([0.1 * np.sin(2 * np.pi * 440 * t)] * 2, axis=1).astype(np.float32)
+            sf.write(str(ws / "media" / "audio" / "premaster_48k.wav"), stereo, sr)
+            c = dict(aa.DEFAULTS)
+            c["master_mode"] = "fast"
+            with mock.patch.dict(os.environ, {"AICN_CACHE_DIR": str(Path(td) / "gcache")}), \
+                 mock.patch.object(aa.gc, "collect", wraps=gc.collect) as gc_spy:
+                aa.cmd_master(str(ws), c)
+            self.assertGreaterEqual(gc_spy.call_count, 2)
+            self.assertTrue((ws / "media" / "master_audio_48k.wav").is_file())
 
 
 class TestAicnAudioLoudVocalClamp(unittest.TestCase):

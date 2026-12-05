@@ -1,5 +1,20 @@
 # Changelog
 
+## 3.4.0 (2026-12-05)
+- **Subtitle ROI Calibration v1.1 (`ocr-1.1`), Stage 0 Modal `target_fps` Lock, Pipelined Single-Warm-VieNeu `produce` & Structured 3-Tier Translation Architecture:**
+  - **Subtitle ROI Calibration v1.1 + Static Disclaimer Auto-Exclusion (`scripts/ocr_hardsub.py`, `scripts/aicn_platform.py`, `scripts/run_asr_and_scan.py`, `scripts/aicn.py`):**
+    - Upgraded `OCR_PIPELINE_VERSION` to `"ocr-1.1"` with bottom-45% (`y_scan0 = int(h * 0.55)`) sampling, `classify_static_and_dynamic_boxes()` (canonical disclaimer patterns + split-box / fuzzy `>= 0.70` persistence `>= 40%` frames + `±6px` band sweep), and `select_dialogue_band()` (median-anchored clustering, `(unique_dynamic_texts, total_hits)` scoring, 2-line companion inclusion, strict `>= 6px` static clearance, `min(max(120, int(3.8 * med_h)), int(0.24 * h))` cap, even rounding in bounds).
+    - Added hub-level `<hub>/config/subtitle_roi.json` persistence (`load_hub_subtitle_roi` / `save_hub_subtitle_roi` under `ap.file_lock` protecting `"manual"` overrides) for `0.0s` `reused_from_hub=True` calibration on Units `02..N`, manual `--roi y0,h` override (`stage1_asr_key(..., roi=...)` isolated), atomic 2×2 visual proof `frames/audit/roi_calibration.jpg` (`render_roi_calibration_proof`), and defensive `strip_static_disclaimer_text()` in both `extract_ocr_spans` and `vocal_gate_ocr_spans`.
+    - Measured live on 9:16 *Nhu Nhu* Tập 2 `unit_01_ep081_090`: **`roi_h` dropped from `610px` to `120px`** (`crop=960x106`), **`ocr_s` dropped `9.1×` from `91.75s` to `10.09s`**, **`162/162` recall**, and **`0` leaked disclaimer lines**.
+  - **Stage 0 Modal `target_fps` Auto-Lock (`scripts/init_workspace.py`):**
+    - Added `compute_modal_fps()` (mode across `episodes_manifest` with `r_fps` tie-break, exact `23.976`/`29.97` preservation vs integer lock) and locked series-wide `target_fps` alongside `target_resolution` in `<hub>/config/series_config.json` under `ap.file_lock(.series_config.lock)`. Single-video normalization runs `scale+pad` only on `diff_res` and `fps=` on `diff_fps` with clean `libx264` fallback.
+  - **Pipelined Single-Warm-VieNeu `produce` & Low-Peak-RAM Hygiene (`scripts/aicn_audio.py`, `scripts/aicn.py`):**
+    - Added `warm_tts_context()` holding ONE warm VieNeu CUDA session across all units in `cmd_batch_all` while a bounded CPU finisher (`AICN_AUDIO_MIX_WORKERS`, default `2`) streams `[AICN_UNIT_READY]` / `[AICN_UNIT_FAILED]` markers incrementally without blocking healthy units, plus explicit array `del` + `gc.collect()` in `cmd_mix`, `cmd_master`, `_run_audio_checks`, and `_finish_plan`.
+    - `aicn.py run-series --phase produce` streams `batch-all` via `subprocess.Popen` (`PYTHONUNBUFFERED=1`) and dispatches NVENC `render + verify-render + qa-extract` immediately upon `[AICN_UNIT_READY]` concurrently with remaining `batch-all` units.
+  - **Structured 3-Tier Translation Architecture (`scripts/aicn_translate.py`) & Live Cheap-Model Proof:**
+    - Built `outline-input`, `prep`, `apply`, and `patch` subcommands: `<hub>/config/series_context.json` (`story_arc`, `pronoun_shifts`, per-unit `summary`/`active_cast`, rolling 5-cue `tail_cues`), compact `02_translator_context.md`, chunked 9-column worksheets (`55` cues/chunk + `5`-cue `# CONTEXT_OVERLAP`) with exact Stage 3 `avail_s`/`max_syl`/`impossible_slot`, deterministic auto-hygiene (`...`→`…`, `,,`→`, `, speaker aliases, `<en>` wrap, 100% `"Trúc Ly"`), `[DROP]`/`[MERGE_PREV]` guards, and surgical `02_translation_fixlist.json` + `patch` loop.
+    - Verified live with `gemini-4-hydrogen-low` on *Nhu Nhu* Tập 2 `unit_01_ep081_090`: **`100.0/100 PASS`** in **`~54s`** (`161` kept + `1` `impossible_slot` `#93` dropped, `161/161` IPA PASS, `0` CJK/pacing errors, `100.0%` acoustic coverage).
+
 ## 3.3.0 (2026-12-05)
 - **Hardsub OCR-First Hybrid Stage 1 (`ocr-1.0`), CAM++ Cross-Unit Diarization (`diar-1.0`), `3x4` Contact Sheet Visual QA & 4 P0 Bottleneck Fixes:**
   - **Hardsub OCR-First Extraction (`scripts/ocr_hardsub.py`, `ocr-1.0`):**

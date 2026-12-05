@@ -1,4 +1,4 @@
-# Folder, Naming & Markdown Contract (`v3.3.0`)
+# Folder, Naming & Markdown Contract (`v3.4.0`)
 
 ## 1. Series Naming Rule (Mandatory — Enforced by `aicn.py init-series`)
 
@@ -18,8 +18,8 @@ Pure content SHA-256 stores shared across all series and surviving unit/hub rena
 ```text
 <project_root>/.cache/                    # (fallback: ~/.cache/aicn/)
 ├── content_hash.db                       # SQLite-WAL stat->sha256 index (PRAGMA journal_mode=WAL; busy_timeout=15000)
-├── asr/<stage1_asr_key>.json             # Stage 1 hybrid/Whisper cache (asr-4.2; mode=auto|ocr includes ocr-1.0 & diar-1.0)
-├── ocr_hardsub/<ocr_cache_key>.json      # Pure content-SHA-256 hardsub ROI + coalesced OCR spans (ocr-1.0)
+├── asr/<stage1_asr_key>.json             # Stage 1 hybrid/Whisper cache (asr-4.2; mode=auto|ocr includes ocr-1.1, diar-1.0, optional roi)
+├── ocr_hardsub/<ocr_cache_key>.json      # Pure content-SHA-256 hardsub ROI + coalesced OCR spans (ocr-1.1; isolated on --roi override)
 ├── waveform/<wf_sig>.{json,npy}          # Cached 50ms voice_mask + merged_bursts (wf-4.2)
 ├── models/campplus_zh_en.onnx            # Cached sherpa-onnx CAM++ speaker embedding model (~28 MB)
 ├── stems/<stems_key>/                    # Demucs 48 kHz PCM_16 vocals.wav & accomp.wav (aicn-audio-1.0)
@@ -44,8 +44,12 @@ workspace/<series-slug>/
 ├── config/
 │   ├── rights.json                       # License basis & proof (required != "unknown")
 │   ├── series_bible.json                 # Shared character roster, pronoun matrix (xưng hô), glossary, voices, source_language
-│   ├── series_config.json                # localization_mode: "voice_dub", target_resolution, target_fps, genre, title_vi, title_zh
-│   └── series_speaker_bank.json          # Cross-unit CAM++ SPK_xx centroids & character_name links (diar-1.0)
+│   ├── series_config.json                # localization_mode: "voice_dub", locked target_resolution & modal target_fps, genre, title_vi, title_zh
+│   ├── series_context.json               # Stage 1.5 story_arc, pronoun_shifts, new_characters & per-unit summary/active_cast/tail_cues
+│   ├── series_speaker_bank.json          # Cross-unit CAM++ SPK_xx centroids & character_name links (diar-1.0)
+│   └── subtitle_roi.json                 # Hub-level calibrated OCR v1.1 ROI profiles keyed by WxH (reused in 0.0s on Units 02..N)
+├── data/
+│   └── 01_series_outline_input.tsv       # Compact multi-unit Chinese OCR digest from `aicn_translate.py outline-input`
 ├── source_inbox/
 │   ├── raw/                              # Raw downloads (ep01.mp4..epNN.mp4), immutable
 │   └── batch_01_ep01_10/ ...             # 10-ep hardlinked input batches (ep01.mp4..ep10.mp4)
@@ -95,6 +99,12 @@ units/<batch>/
 │   ├── 01_pass2b_recovery_report.json    # Multi-band Pass 2B recovery & verified_non_speech_gaps log
 │   ├── 01_waveform_voice_audit.json      # 50 ms acoustic voice mask & strict monotonic alignment report (wf-4.0)
 │   ├── 01_extracted_audit_manifest.json  # Stage 1 audit frames + content SHA-256
+│   ├── 02_translation_packet.json        # Structured Stage 2 packet (pacing cfg, active cast, filtered pronouns, cues, chunks)
+│   ├── 02_translator_context.md          # Compact self-contained Stage 2 translator brief (~5-6 KB)
+│   ├── 02_translation_worksheet.tsv      # Full unit 9-column worksheet (`avail_s`, `max_syl`, `impossible_slot`, `speaker_hint`, `glossary_hits`)
+│   ├── chunks/chunk_01.tsv .. chunk_K.tsv # Chunked worksheets (+5-cue read-only overlap) & `chunk_XX_draft.tsv` drafts
+│   ├── 02_translation_draft.tsv          # Merged 4-column draft TSV (updated by `apply`/`patch`)
+│   ├── 02_translation_fixlist.json       # Concise failing cue diagnostics written when `apply` exits 2 (deleted on 100/100 PASS)
 │   ├── 02_bilingual_script.json          # Dual-layer script (`zh_text`, `sub_text`, `tts_text`, `speaker`)
 │   ├── 03_aligned_subtitles.json         # Per-clause SRT timing + `utterance_id` / `utterance_wav` / `tempo_ratio`
 │   ├── 03_dub_sentences.json             # Indivisible utterance synthesis log & overflow trim guidance
@@ -111,6 +121,7 @@ units/<batch>/
 │   ├── .staging_final.mp4                # Hardlink to .staging_render.mp4 for Stage 5 QA
 │   └── final_<batch>_vi.mp4              # Hardlink promoted by verify_stage_5.py (hashed by Stage 5 gate)
 ├── frames/
+│   ├── audit/roi_calibration.jpg         # Stage 1 OCR v1.1 2x2 ROI calibration proof (GREEN dialogue ROI, RED static bands)
 │   ├── audit/frame_NNNNs.jpg             # Stage 1 visual audit keyframes
 │   ├── audit/audit_contact_sheet.jpg     # Stage 1 labeled 3x4 visual audit contact sheet (SHA-256 verified)
 │   ├── audit/speaker_portraits.jpg       # CAM++ SPK_xx cleanest portrait reference sheet

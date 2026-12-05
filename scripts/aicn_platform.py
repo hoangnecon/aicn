@@ -26,10 +26,10 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator
 
-# ----------------------------------------------------------------- Canonical v3.2.0 pipeline versions (Single Source of Truth)
+# ----------------------------------------------------------------- Canonical v3.4.0 pipeline versions (Single Source of Truth)
 ASR_PIPELINE_VERSION = "asr-4.2"
 WAVEFORM_CACHE_VERSION = "wf-4.2"
-OCR_PIPELINE_VERSION = "ocr-1.0"
+OCR_PIPELINE_VERSION = "ocr-1.1"
 DIAR_PIPELINE_VERSION = "diar-1.0"
 STEMS_VERSION = "aicn-audio-1.0"
 AUDIO_VERSION = "aicn-audio-3.2"
@@ -466,6 +466,7 @@ def stage1_asr_key(
     mode: str | None = None,
     ocr_version: str = OCR_PIPELINE_VERSION,
     diar_version: str = DIAR_PIPELINE_VERSION,
+    roi: tuple[int, int] | list[int] | None = None,
 ) -> str:
     """Canonical content-addressed Stage 1 ASR cache key (zero path dependence)."""
     payload: dict[str, Any] = {
@@ -479,6 +480,8 @@ def stage1_asr_key(
         payload["mode"] = mode
         payload["ocr_v"] = ocr_version
         payload["diar_v"] = diar_version
+        if roi is not None:
+            payload["roi"] = [int(roi[0]), int(roi[1])]
     return hash_obj(payload)[:24]
 
 

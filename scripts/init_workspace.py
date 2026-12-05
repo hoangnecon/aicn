@@ -6,12 +6,14 @@ config & JSON schema templates (`config/project_config.json`, `config/series_bib
 Markdown logs (`00..04.md`), and sign Stage 0 CI/CD gate token (`.cicd/stage_0_gate.json`).
 """
 import argparse
+import contextlib
 import glob
 import json
 import os
 import shutil
 import subprocess
 import sys
+from collections import Counter
 from datetime import datetime
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -44,6 +46,26 @@ def parse_fps(fps_str: str) -> float:
     return float(fps_str)
 
 
+def compute_modal_fps(episodes_meta: list[dict], fallback_fps: float = 0.0) -> int | float | None:
+    """Compute canonical modal FPS from episodes_manifest (tie-breaking toward fallback_fps)."""
+    vals = [
+        round(float(ep["fps"]), 3)
+        for ep in (episodes_meta or [])
+        if float(ep.get("fps") or 0.0) > 1.0
+    ]
+    if not vals:
+        if float(fallback_fps or 0.0) > 1.0:
+            vals = [round(float(fallback_fps), 3)]
+        else:
+            return None
+    counts = Counter(vals)
+    max_cnt = max(counts.values())
+    top_vals = [v for v, cnt in counts.items() if cnt == max_cnt]
+    fb_norm = round(float(fallback_fps), 3) if float(fallback_fps or 0.0) > 1.0 else None
+    best = fb_norm if (fb_norm is not None and fb_norm in top_vals) else top_vals[0]
+    return int(round(best)) if abs(best - round(best)) < 1e-3 else round(best, 3)
+
+
 def format_timecode(seconds: float) -> str:
     seconds = max(0.0, float(seconds))
     hrs = int(seconds // 3600)
@@ -64,6 +86,19 @@ def link_or_copy(src: str, dst: str):
         os.link(src, dst)
     except OSError:
         shutil.copy2(src, dst)
+
+
+def _run_ffmpeg_norm(build_cmd, label: str = "normalize"):
+    """Run hardware-encoded ffmpeg normalization with clean CPU libx264 fallback on encoder failure."""
+    hw_args = ap.vendor_h264_encode_args("5500k") if ap else ["-c:v", "libx264", "-preset", "medium", "-b:v", "5500k", "-pix_fmt", "yuv420p"]
+    cpu_args = ["-c:v", "libx264", "-preset", "medium", "-b:v", "5500k", "-pix_fmt", "yuv420p"]
+    try:
+        subprocess.run(build_cmd(hw_args), check=True)
+    except subprocess.CalledProcessError:
+        if hw_args == cpu_args:
+            raise
+        print(f"[INIT] WARNING: hardware encoder failed during {label}; retrying with libx264", flush=True)
+        subprocess.run(build_cmd(cpu_args), check=True)
 
 
 def ingest_and_build_episodes_manifest(
@@ -181,20 +216,22 @@ def ingest_and_build_episodes_manifest(
             fps_str = str(int(round(eff_fps))) if abs(eff_fps - round(eff_fps)) < 1e-2 else f"{eff_fps:.3f}"
             print(f"[INIT] Normalizing & concatenating {len(canonical_eps)} mixed-spec episodes ({w0}x{h0}@{fps_str}fps) -> {master_dst}", flush=True)
             norm_eps = []
-            vcodec_args = ap.vendor_h264_encode_args("5500k") if ap else ["-c:v", "h264_videotoolbox", "-b:v", "5500k", "-pix_fmt", "yuv420p"]
             for idx, ep_p in enumerate(canonical_eps, start=1):
                 norm_p = os.path.join(source_dir, f".norm_ep{idx:02d}.mp4")
-                subprocess.run([
-                    ap.find_tool("ffmpeg") if ap else "ffmpeg", "-y", "-i", ep_p,
-                    "-map", "0:v:0", "-map", "0:a:0",
-                    "-vf", f"scale={w0}:{h0}:force_original_aspect_ratio=decrease,pad={w0}:{h0}:(ow-iw)/2:(oh-ih)/2,fps={fps_str},setpts=PTS-STARTPTS",
-                    "-af", "asetpts=PTS-STARTPTS",
-                    "-video_track_timescale", "15360",
-                    "-avoid_negative_ts", "make_zero",
-                    *vcodec_args,
-                    "-c:a", "aac", "-ar", "48000", "-ac", "2",
-                    norm_p
-                ], check=True)
+                _run_ffmpeg_norm(
+                    lambda vargs, _ep=ep_p, _np=norm_p: [
+                        ap.find_tool("ffmpeg") if ap else "ffmpeg", "-y", "-i", _ep,
+                        "-map", "0:v:0", "-map", "0:a:0",
+                        "-vf", f"scale={w0}:{h0}:force_original_aspect_ratio=decrease,pad={w0}:{h0}:(ow-iw)/2:(oh-ih)/2,fps={fps_str},setpts=PTS-STARTPTS",
+                        "-af", "asetpts=PTS-STARTPTS",
+                        "-video_track_timescale", "15360",
+                        "-avoid_negative_ts", "make_zero",
+                        *vargs,
+                        "-c:a", "aac", "-ar", "48000", "-ac", "2",
+                        _np,
+                    ],
+                    label=f"episode {idx}",
+                )
                 norm_eps.append(norm_p)
             with open(concat_txt, "w", encoding="utf-8") as f:
                 for np_path in norm_eps:
@@ -222,24 +259,30 @@ def ingest_and_build_episodes_manifest(
         diff_fps = bool(target_fps is not None and float(target_fps) > 1.0 and mfps > 0 and abs(mfps - float(target_fps)) > 0.05)
         if diff_res or diff_fps:
             w0, h0 = (int(target_resolution[0]), int(target_resolution[1])) if target_resolution is not None else (mw, mh)
-            vf_parts = [f"scale={w0}:{h0}:force_original_aspect_ratio=decrease", f"pad={w0}:{h0}:(ow-iw)/2:(oh-ih)/2"]
+            vf_parts = []
+            if diff_res:
+                vf_parts.extend([f"scale={w0}:{h0}:force_original_aspect_ratio=decrease", f"pad={w0}:{h0}:(ow-iw)/2:(oh-ih)/2"])
+            mfps_str = str(int(round(mfps))) if abs(mfps - round(mfps)) < 1e-2 else f"{mfps:.3f}"
+            fps_str = mfps_str
             if diff_fps:
                 eff_fps = float(target_fps)
                 fps_str = str(int(round(eff_fps))) if abs(eff_fps - round(eff_fps)) < 1e-2 else f"{eff_fps:.3f}"
                 vf_parts.append(f"fps={fps_str}")
             norm_tmp = os.path.join(source_dir, ".norm_master.mp4")
-            vcodec_args = ap.vendor_h264_encode_args("5500k") if ap else ["-c:v", "libx264", "-preset", "medium", "-b:v", "5500k", "-pix_fmt", "yuv420p"]
-            print(f"[INIT] Normalizing single-video unit ({mw}x{mh} -> {w0}x{h0}) -> {master_dst}", flush=True)
-            subprocess.run([
-                ap.find_tool("ffmpeg") if ap else "ffmpeg", "-y", "-i", master_dst,
-                "-map", "0:v:0", "-map", "0:a:0?",
-                "-vf", ",".join(vf_parts),
-                "-af", "aresample=async=1:first_pts=0",
-                "-avoid_negative_ts", "make_zero",
-                *vcodec_args,
-                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-                norm_tmp,
-            ], check=True)
+            print(f"[INIT] Normalizing single-video unit ({mw}x{mh}@{mfps_str}fps -> {w0}x{h0}@{fps_str}fps) -> {master_dst}", flush=True)
+            _run_ffmpeg_norm(
+                lambda vargs: [
+                    ap.find_tool("ffmpeg") if ap else "ffmpeg", "-y", "-i", master_dst,
+                    "-map", "0:v:0", "-map", "0:a:0?",
+                    "-vf", ",".join(vf_parts),
+                    "-af", "aresample=async=1:first_pts=0",
+                    "-avoid_negative_ts", "make_zero",
+                    *vargs,
+                    "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                    norm_tmp,
+                ],
+                label="single-video unit",
+            )
             os.replace(norm_tmp, master_dst)
             if len(canonical_eps) == 1:
                 link_or_copy(master_dst, canonical_eps[0])
@@ -679,33 +722,56 @@ def main():
 
     width = int(v_stream.get("width", 1920))
     height = int(v_stream.get("height", 1080))
-
-    # Lock series-wide target_resolution on first unit if not already locked
-    if series_hub_dir and width > 0 and height > 0:
-        scfg_p = os.path.join(series_hub_dir, "config", "series_config.json")
-        try:
-            scfg = {}
-            if os.path.exists(scfg_p):
-                with open(scfg_p, "r", encoding="utf-8") as f:
-                    scfg = json.load(f) or {}
-            tr_cur = scfg.get("target_resolution")
-            has_locked = isinstance(tr_cur, (list, tuple)) and len(tr_cur) == 2 and int(tr_cur[0]) > 0 and int(tr_cur[1]) > 0
-            if not has_locked:
-                scfg["target_resolution"] = [width, height]
-                if ap is not None and hasattr(ap, "atomic_write_json"):
-                    ap.atomic_write_json(scfg_p, scfg)
-                else:
-                    tmp_scfg = f"{scfg_p}.{os.getpid()}.tmp"
-                    with open(tmp_scfg, "w", encoding="utf-8") as f:
-                        json.dump(scfg, f, ensure_ascii=False, indent=2)
-                    os.replace(tmp_scfg, scfg_p)
-                print(f"[INIT] Locked series-wide target_resolution=[{width}, {height}] in series_config.json", flush=True)
-        except Exception as exc:
-            print(f"[INIT] WARNING: failed to lock target_resolution in series_config.json: {exc}", flush=True)
     duration = float(fmt.get("duration", 0.0))
     r_fps = parse_fps(v_stream.get("r_frame_rate", "30/1"))
     avg_fps = parse_fps(v_stream.get("avg_frame_rate", "30/1"))
     is_vfr = abs(r_fps - avg_fps) > 0.5
+
+    # Lock series-wide target_resolution and modal target_fps on first unit if not already locked
+    if series_hub_dir and width > 0 and height > 0:
+        scfg_p = os.path.join(series_hub_dir, "config", "series_config.json")
+        scfg_lock = os.path.join(series_hub_dir, "config", ".series_config.lock")
+        lock_ctx = ap.file_lock(scfg_lock, label="series_config") if (ap is not None and hasattr(ap, "file_lock")) else contextlib.nullcontext()
+        try:
+            modal_fps = compute_modal_fps(episodes_manifest.get("episodes", []), fallback_fps=r_fps)
+            with lock_ctx:
+                scfg = {}
+                if os.path.exists(scfg_p):
+                    with open(scfg_p, "r", encoding="utf-8") as f:
+                        scfg = json.load(f) or {}
+                tr_cur = scfg.get("target_resolution")
+                has_locked_res = isinstance(tr_cur, (list, tuple)) and len(tr_cur) == 2 and int(tr_cur[0]) > 0 and int(tr_cur[1]) > 0
+                tf_cur = scfg.get("target_fps")
+                has_locked_fps = False
+                if tf_cur is not None:
+                    try:
+                        has_locked_fps = float(tf_cur) > 1.0
+                    except (TypeError, ValueError):
+                        has_locked_fps = False
+
+                locked_res_now = False
+                locked_fps_now = False
+                if not has_locked_res:
+                    scfg["target_resolution"] = [width, height]
+                    locked_res_now = True
+                if not has_locked_fps and modal_fps is not None and float(modal_fps) > 1.0:
+                    scfg["target_fps"] = modal_fps
+                    locked_fps_now = True
+
+                if locked_res_now or locked_fps_now:
+                    if ap is not None and hasattr(ap, "atomic_write_json"):
+                        ap.atomic_write_json(scfg_p, scfg)
+                    else:
+                        tmp_scfg = f"{scfg_p}.{os.getpid()}.tmp"
+                        with open(tmp_scfg, "w", encoding="utf-8") as f:
+                            json.dump(scfg, f, ensure_ascii=False, indent=2)
+                        os.replace(tmp_scfg, scfg_p)
+                if locked_res_now:
+                    print(f"[INIT] Locked series-wide target_resolution=[{width}, {height}] in series_config.json", flush=True)
+                if locked_fps_now:
+                    print(f"[INIT] Locked series-wide target_fps={scfg['target_fps']} in series_config.json", flush=True)
+        except Exception as exc:
+            print(f"[INIT] WARNING: failed to lock target_resolution/target_fps in series_config.json: {exc}", flush=True)
 
     aspect_mode = "landscape_16x9" if width >= height else "vertical_9x16"
 

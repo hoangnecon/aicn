@@ -66,13 +66,18 @@ class TestPlatformKeysAndBatchSize(unittest.TestCase):
         k_none = ap.stage1_asr_key("src1", "voc1", "large-v3", "zh")
         k_whisp = ap.stage1_asr_key("src1", "voc1", "large-v3", "zh", mode="whisper")
         k_auto = ap.stage1_asr_key("src1", "voc1", "large-v3", "zh", mode="auto")
+        k_auto_roi = ap.stage1_asr_key("src1", "voc1", "large-v3", "zh", mode="auto", roi=(1280, 156))
+        k_whisp_roi = ap.stage1_asr_key("src1", "voc1", "large-v3", "zh", mode="whisper", roi=(1280, 156))
         k_ocr = ap.stage1_asr_key("src1", "voc1", "large-v3", "zh", mode="ocr")
 
         self.assertEqual(k_none, k_whisp)
+        self.assertEqual(k_none, k_whisp_roi)
         self.assertNotEqual(k_none, k_auto)
+        self.assertNotEqual(k_auto, k_auto_roi)
         self.assertNotEqual(k_none, k_ocr)
         self.assertNotEqual(k_auto, k_ocr)
         self.assertEqual(ras._stage1_asr_key("src1", "voc1", "large-v3", "zh", mode="auto"), k_auto)
+        self.assertEqual(ras._stage1_asr_key("src1", "voc1", "large-v3", "zh", mode="auto", roi=(1280, 156)), k_auto_roi)
 
     def test_detect_whisper_batch_size(self):
         self.assertEqual(ap.detect_whisper_batch_size({"backend": "cuda", "vram_gb": 6.0, "cuda": True}), 8)
@@ -90,7 +95,7 @@ class TestPlatformKeysAndBatchSize(unittest.TestCase):
             (ws / "media" / "stems" / "vocals.wav").write_bytes(b"voc")
             (ws / "config" / "project_config.json").write_text(json.dumps({"source_language": "zh"}), encoding="utf-8")
             (ws / ".cache" / "stage1_asr_cache.json").write_text(
-                json.dumps({"model": "large-v3", "source_lang": "zh", "mode": "auto"}),
+                json.dumps({"model": "large-v3", "source_lang": "zh", "mode": "auto", "roi": [1280, 156]}),
                 encoding="utf-8",
             )
             k_aicn = aicn.stage1_key(str(ws))
@@ -100,6 +105,7 @@ class TestPlatformKeysAndBatchSize(unittest.TestCase):
                 "large-v3",
                 "zh",
                 mode="auto",
+                roi=[1280, 156],
             )
             self.assertEqual(k_aicn, k_expected)
 
@@ -115,6 +121,7 @@ class TestHybridHelpers(unittest.TestCase):
         spans = [
             {"id": 1, "start": 0.5, "end": 2.0, "text": "第一集", "score": 0.99},  # silent title card
             {"id": 2, "start": 4.1, "end": 5.4, "text": "有话好好说", "score": 0.97},
+            {"id": 3, "start": 4.2, "end": 5.2, "text": "影视效果 内容虚构 无不良导向", "score": 0.98},
         ]
         kept, dropped = ras.vocal_gate_ocr_spans(spans, voice_mask, voc, sr=sr)
         self.assertEqual(len(kept), 1)
@@ -275,11 +282,12 @@ class TestAicnRunSeriesPrepDryRun(unittest.TestCase):
                 )
 
             r_auto = subprocess.run(
-                [sys.executable, aicn_py, "run-series", "--hub", str(hub), "--phase", "prep", "--dry-run"],
+                [sys.executable, aicn_py, "run-series", "--hub", str(hub), "--phase", "prep", "--roi", "1280,156", "--dry-run"],
                 capture_output=True, text=True,
             )
             self.assertEqual(r_auto.returncode, 0, r_auto.stderr)
             self.assertIn("asr_mode=auto", r_auto.stdout)
+            self.assertIn("roi=1280,156", r_auto.stdout)
             self.assertIn("batch-separate(2)", r_auto.stdout)
             self.assertIn("batch-ocr(2)[CPU+NVDEC]", r_auto.stdout)
             self.assertIn("batch-asr(2)", r_auto.stdout)

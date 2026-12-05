@@ -1,6 +1,7 @@
 """Unit tests for scripts/ocr_hardsub.py (v3.3.0)."""
 
 import io
+import json
 import os
 import shutil
 import sys
@@ -284,21 +285,96 @@ class TestExtractVisualRuns(unittest.TestCase):
 
 
 class TestDetectHardsubRoi(unittest.TestCase):
-    def test_positive_centered_subs_and_negative_corner_logo(self):
+    def test_positive_varying_subs_with_static_disclaimer_exclusion_and_clearance(self):
+        # 1080x1920 video; scale = 960/1080 = 0.888889; y_scan0 = int(1920 * 0.55) = 1056
+        # Dialogue at y_full ~ 1300..1354 (inside scan crop y_local ~ 244..298)
+        # Static disclaimer at y_full ~ 1830..1865 (inside scan crop y_local ~ 774..809)
+        scale = 960.0 / 1080.0
+        y_scan0 = int(1920 * 0.55)
+        n_frames = 12
+        dummy_frames = [np.zeros((int((1920 - y_scan0) * scale), 960, 3), dtype=np.uint8) for _ in range(n_frames)]
+
+        dlg_lines = [
+            "乖蛋快过来", "爸爸在这里", "你人最好啦", "我们一起回家",
+            "不要乱跑哦", "麦乳精好喝吗", "明天再去公园", "太好了谢谢你",
+            "大家快看这里", "小心台阶呀", "晚上吃饺子", "真是个小机灵",
+        ]
+
+        def make_box(x0_f, y0_f, x1_f, y1_f):
+            return [
+                [x0_f * scale, (y0_f - y_scan0) * scale],
+                [x1_f * scale, (y0_f - y_scan0) * scale],
+                [x1_f * scale, (y1_f - y_scan0) * scale],
+                [x0_f * scale, (y1_f - y_scan0) * scale],
+            ]
+
+        call_idx = {"i": 0}
+
+        def fake_ocr(_bgr):
+            i = call_idx["i"]
+            call_idx["i"] += 1
+            items = [
+                (make_box(240, 1300, 840, 1354), dlg_lines[i % len(dlg_lines)], 0.96),
+                # Split static disclaimer boxes on the same bottom Y-band
+                (make_box(160, 1830, 380, 1864), "影视效果", 0.95),
+                (make_box(400, 1830, 620, 1864), "内容虚构", 0.95),
+                (make_box(640, 1830, 900, 1864), "无不良导向", 0.95),
+            ]
+            # Add 1-frame transient shirt logo far away
+            if i == 3:
+                items.append((make_box(420, 1120, 620, 1160), "UNDER ARMOUR", 0.92))
+            return items, 0.01
+
+        with mock.patch("ocr_hardsub._sample_bottom_frames_pyav", return_value=dummy_frames):
+            roi = oh.detect_hardsub_roi("v.mp4", w=1080, h=1920, dur=30.0, ocr=fake_ocr, n_samples=n_frames)
+
+        self.assertTrue(roi["has_hardsub"])
+        self.assertEqual(roi["hits"], n_frames)
+        self.assertEqual(roi["roi_h"] % 2, 0)
+        self.assertGreaterEqual(roi["roi_h"], 64)
+        self.assertLessEqual(roi["roi_h"], 200)
+        self.assertGreaterEqual(len(roi["static_excluded_bands"]), 1)
+        sb = roi["static_excluded_bands"][0]
+        self.assertLessEqual(roi["roi_y0"] + roi["roi_h"], sb["y0"] - 6.0)
+        self.assertEqual(roi["y_scan0"], y_scan0)
+
+    def test_two_line_dialogue_companion_and_static_only_negative(self):
+        # 2-line dialogue: line 1 at y=1300..1345, line 2 at y=1355..1400 (within 1.45 * med_h)
+        dyn = []
+        for fi, (t1, t2) in enumerate([
+            ("第一句台词", "第二行补充"),
+            ("你好呀小姐", "快点进来吧"),
+            ("怎么这么晚", "家里都等急"),
+            ("别担心妈妈", "我已经回来"),
+            ("太好了乖乖", "快去洗手吧"),
+            ("今天的晚餐", "有你最爱吃"),
+        ]):
+            dyn.append({"frame_idx": fi, "x0": 250, "y0": 1300, "x1": 830, "y1": 1345, "cx": 0.5, "yc": 1322.5, "h": 45, "text": t1, "score": 0.95})
+            dyn.append({"frame_idx": fi, "x0": 280, "y0": 1355, "x1": 800, "y1": 1400, "cx": 0.5, "yc": 1377.5, "h": 45, "text": t2, "score": 0.94})
+
+        static_bands = [{"y0": 1412.0, "y1": 1444.0, "yc": 1428.0, "x0": 200, "x1": 880, "cx": 0.5, "text": "影视效果内容虚构", "frames": 6, "ratio": 1.0, "reason": "canonical_disclaimer"}]
+        roi = oh.select_dialogue_band(dyn, static_bands, h=1920, n_samples=12)
+        self.assertTrue(roi["has_hardsub"])
+        self.assertEqual(roi["roi_h"] % 2, 0)
+        # Must cover 2nd line while keeping >= 6px clearance above static band at y0=1412
+        self.assertLessEqual(roi["roi_y0"] + roi["roi_h"], 1412 - 6)
+        self.assertLessEqual(roi["roi_y0"], 1300)
+
+        # Static-only negative (even with 12/12 frames, must return has_hardsub=False)
+        static_only = [
+            {"frame_idx": fi, "x0": 200, "y0": 1820, "x1": 880, "y1": 1860, "cx": 0.5, "yc": 1840.0, "h": 40, "text": "某平台独家播出", "score": 0.96}
+            for fi in range(12)
+        ]
+        d_boxes, s_boxes, s_bands = oh.classify_static_and_dynamic_boxes(static_only, n_frames=12)
+        self.assertEqual(len(d_boxes), 0)
+        self.assertEqual(len(s_boxes), 12)
+        self.assertEqual(len(s_bands), 1)
+        roi_neg = oh.select_dialogue_band(d_boxes, s_bands, h=1920, n_samples=12)
+        self.assertFalse(roi_neg["has_hardsub"])
+
+    def test_negative_corner_logo_and_empty(self):
         dummy_frames = [np.zeros((140, 320, 3), dtype=np.uint8) for _ in range(8)]
 
-        # Positive: centered bottom subtitles in all 8 samples
-        centered_box = [[100, 80], [220, 80], [220, 105], [100, 105]]
-        pos_ocr = mock.MagicMock(return_value=([(centered_box, "有话好好说", 0.96)], 0.01))
-        with mock.patch("ocr_hardsub._sample_bottom_frames_pyav", return_value=dummy_frames):
-            roi_pos = oh.detect_hardsub_roi("v.mp4", w=1080, h=1920, dur=30.0, ocr=pos_ocr, n_samples=8)
-        self.assertTrue(roi_pos["has_hardsub"])
-        self.assertEqual(roi_pos["hits"], 8)
-        self.assertEqual(roi_pos["roi_h"] % 2, 0)
-        self.assertGreaterEqual(roi_pos["roi_h"], 64)
-        self.assertLessEqual(roi_pos["roi_y0"] + roi_pos["roi_h"], 1920)
-
-        # Negative 1: corner-only logo outside 0.18..0.82 (cx ~ 0.08)
         corner_box = [[5, 10], [45, 10], [45, 30], [5, 30]]
         logo_ocr = mock.MagicMock(return_value=([(corner_box, "卫视高清", 0.98)], 0.01))
         with mock.patch("ocr_hardsub._sample_bottom_frames_pyav", return_value=dummy_frames):
@@ -306,12 +382,118 @@ class TestDetectHardsubRoi(unittest.TestCase):
         self.assertFalse(roi_logo["has_hardsub"])
         self.assertEqual(roi_logo["hits"], 0)
 
-        # Negative 2: no detections at all
         empty_ocr = mock.MagicMock(return_value=(None, 0.01))
         with mock.patch("ocr_hardsub._sample_bottom_frames_pyav", return_value=dummy_frames):
             roi_empty = oh.detect_hardsub_roi("v.mp4", w=1080, h=1920, dur=30.0, ocr=empty_ocr, n_samples=8)
         self.assertFalse(roi_empty["has_hardsub"])
         self.assertEqual(roi_empty["hits"], 0)
+
+
+class TestStaticDisclaimerFilters(unittest.TestCase):
+    def test_is_and_strip_static_disclaimer_text(self):
+        self.assertTrue(oh.is_static_disclaimer_text("影视效果 内容虚构 无不良导向"))
+        self.assertTrue(oh.is_static_disclaimer_text("影现效果内客虚构无不良导回"))
+        self.assertFalse(oh.is_static_disclaimer_text("你不要过来！"))
+
+        self.assertEqual(oh.strip_static_disclaimer_text("影视效果 内容虚构 无不良导向"), "")
+        self.assertEqual(oh.strip_static_disclaimer_text("影现效果内客虚构无不良导回"), "")
+        self.assertEqual(
+            oh.strip_static_disclaimer_text("影视效果，你快点过来！", extra_static_texts=["影视效果"]),
+            "你快点过来！",
+        )
+        self.assertEqual(
+            oh.strip_static_disclaimer_text("天天追剧水", extra_static_texts=["天天追剧水印"]),
+            "",
+        )
+        # Never corrupt normal dialogue
+        self.assertEqual(oh.strip_static_disclaimer_text("我是陆先生，请多关照！"), "我是陆先生，请多关照！")
+
+
+class TestHubPersistenceRoiOverrideAndProof(unittest.TestCase):
+    def test_hub_persistence_reuse_dim_mismatch_and_manual_protection(self):
+        with tempfile.TemporaryDirectory() as td:
+            hub = Path(td) / "series_hub"
+            u1 = hub / "units" / "unit_01"
+            u2 = hub / "units" / "unit_02"
+            (u1 / "config").mkdir(parents=True)
+            (u2 / "config").mkdir(parents=True)
+            v1 = u1 / "master_source.mp4"
+            v2 = u2 / "master_source.mp4"
+            v1.write_bytes(b"unit-1-bytes")
+            v2.write_bytes(b"unit-2-bytes")
+
+            auto_roi = {
+                "has_hardsub": True,
+                "hits": 18,
+                "samples": 24,
+                "roi_y0": 1280,
+                "roi_h": 156,
+                "med_text_h": 52.0,
+                "static_excluded_bands": [{"y0": 1820.0, "y1": 1860.0, "yc": 1840.0, "text": "影视效果 内容虚构", "frames": 24, "ratio": 1.0}],
+                "unique_dynamic_texts": 15,
+                "y_scan0": 1056,
+                "elapsed_s": 1.2,
+                "source": "auto",
+                "reused_from_hub": False,
+            }
+
+            with mock.patch.dict(os.environ, {"AICN_CACHE_DIR": str(Path(td) / "cache")}), \
+                 mock.patch("ocr_hardsub.probe_video_dims", return_value=(1080, 1920, 60.0)), \
+                 mock.patch("ocr_hardsub.detect_hardsub_roi", return_value=dict(auto_roi)) as p_det, \
+                 mock.patch("ocr_hardsub.extract_ocr_spans", return_value=([{"id": 1, "start": 1.0, "end": 2.0, "text": "你好", "score": 0.95}], {"ocr_s": 0.2})), \
+                 mock.patch("ocr_hardsub.render_roi_calibration_proof", return_value=None):
+                r1 = oh.run_hardsub_ocr(v1, workspace=u1)
+                self.assertEqual(p_det.call_count, 1)
+                self.assertFalse(r1["roi"]["reused_from_hub"])
+                self.assertTrue((hub / "config" / "subtitle_roi.json").is_file())
+
+                # Unit 2 in same hub reuses ROI with 0s scan
+                r2 = oh.run_hardsub_ocr(v2, workspace=u2)
+                self.assertEqual(p_det.call_count, 1)  # NOT called again!
+                self.assertTrue(r2["roi"]["reused_from_hub"])
+                self.assertEqual(r2["roi"]["elapsed_s"], 0.0)
+                self.assertEqual(r2["roi"]["roi_y0"], 1280)
+                self.assertEqual(r2["roi"]["roi_h"], 156)
+
+            # Dimension mismatch returns None
+            self.assertIsNone(oh.load_hub_subtitle_roi(hub, 1920, 1080))
+
+            # Manual ROI cannot be overwritten by auto unless forced
+            manual_roi = {"has_hardsub": True, "roi_y0": 1300, "roi_h": 140}
+            self.assertTrue(oh.save_hub_subtitle_roi(hub, 1080, 1920, manual_roi, source="manual"))
+            self.assertFalse(oh.save_hub_subtitle_roi(hub, 1080, 1920, auto_roi, source="auto", force=False))
+            loaded = oh.load_hub_subtitle_roi(hub, 1080, 1920)
+            self.assertEqual(loaded["roi_y0"], 1300)
+            self.assertEqual(loaded["source"], "manual")
+
+    def test_parse_roi_arg_cache_isolation_and_calibration_jpeg(self):
+        self.assertEqual(oh.parse_roi_arg("1280, 156"), (1280, 156))
+        self.assertIsNone(oh.parse_roi_arg(None))
+        with self.assertRaises(ValueError):
+            oh.parse_roi_arg("-5,100")
+
+        k_auto = oh.ocr_cache_key("sha1", ocr_version="ocr-1.1")
+        k_man = oh.ocr_cache_key("sha1", ocr_version="ocr-1.1", extra={"roi": [1280, 156]})
+        self.assertNotEqual(k_auto, k_man)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_jpg = Path(td) / "frames" / "audit" / "roi_calibration.jpg"
+            samples = [(float(i * 5 + 2), np.full((640, 360, 3), 60 + i * 20, dtype=np.uint8)) for i in range(4)]
+            roi_info = {
+                "has_hardsub": True,
+                "roi_y0": 420,
+                "roi_h": 80,
+                "y_scan0": 352,
+                "static_excluded_bands": [{"y0": 580.0, "y1": 610.0, "yc": 595.0, "frames": 24}],
+                "source": "auto",
+            }
+            written = oh.render_roi_calibration_proof("dummy.mp4", 360, 640, 20.0, roi_info, out_jpg, sample_frames=samples)
+            self.assertIsNotNone(written)
+            self.assertTrue(out_jpg.is_file())
+            img = cv2.imread(str(out_jpg))
+            self.assertIsNotNone(img)
+            self.assertGreater(img.shape[0], 640)
+            self.assertGreater(img.shape[1], 360)
 
 
 if __name__ == "__main__":

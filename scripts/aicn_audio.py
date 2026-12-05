@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gc
 import hashlib
 import json
 import os
@@ -797,6 +798,8 @@ def _count_syllables(text):
 
 
 _TTS = None
+UNIT_READY_MARKER = "[AICN_UNIT_READY]"
+UNIT_FAILED_MARKER = "[AICN_UNIT_FAILED]"
 
 
 def _tts_cuda_available():
@@ -816,6 +819,30 @@ def _tts_init(threads=0, device="auto", max_batch_size=16):
         _TTS = Vieneu(mode="v3turbo", device="cuda", max_batch_size=int(max_batch_size))
     else:
         _TTS = Vieneu(mode="v3turbo", precision="fp32", threads=int(threads), device=device)
+
+
+@contextlib.contextmanager
+def warm_tts_context(batch_size=16):
+    """Hold ONE warm VieNeu CUDA session and GPU slot across multiple units."""
+    if not _tts_cuda_available():
+        yield False
+        return
+    bs = max(1, int(batch_size or 16))
+    with ap.gpu_slot("vieneu", vram_mb=1024, label="VIENEU-TTS"):
+        injected_tts = _TTS is not None
+        if _TTS is None:
+            _tts_init(device="cuda", max_batch_size=bs)
+        try:
+            yield True
+        finally:
+            if not injected_tts:
+                globals()["_TTS"] = None
+                try:
+                    gc.collect()
+                    if torch is not None and torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
 
 
 def _peak_guard_tts(w, ceiling=0.98):
@@ -842,28 +869,14 @@ def presynth(jobs, workers, threads=0, batch_size=16):
         by_cfg = defaultdict(list)
         for text, voice, temp, top_k, path in jobs:
             by_cfg[(voice, temp, top_k)].append((text, path))
-        with ap.gpu_slot("vieneu", vram_mb=1024, label="VIENEU-TTS"):
-            injected_tts = _TTS is not None
-            if _TTS is None:
-                _tts_init(device="cuda", max_batch_size=bs)
-            try:
-                for (voice, temp, top_k), items in by_cfg.items():
-                    for start in range(0, len(items), bs):
-                        chunk = items[start: start + bs]
-                        texts = [t for t, _ in chunk]
-                        wavs = _TTS.infer_batch(texts=texts, voice=voice, temperature=temp, top_k=top_k, batch_size=bs)
-                        for (_, path), w in zip(chunk, wavs):
-                            _write_wav16(path, _peak_guard_tts(w), SR)
-            finally:
-                if not injected_tts:
-                    globals()["_TTS"] = None
-                    try:
-                        import gc
-                        gc.collect()
-                        if torch is not None and torch.cuda.is_available():
-                            torch.cuda.empty_cache()
-                    except Exception:
-                        pass
+        with warm_tts_context(batch_size=bs):
+            for (voice, temp, top_k), items in by_cfg.items():
+                for start in range(0, len(items), bs):
+                    chunk = items[start: start + bs]
+                    texts = [t for t, _ in chunk]
+                    wavs = _TTS.infer_batch(texts=texts, voice=voice, temperature=temp, top_k=top_k, batch_size=bs)
+                    for (_, path), w in zip(chunk, wavs):
+                        _write_wav16(path, _peak_guard_tts(w), SR)
         return
     if workers <= 1 or len(jobs) < 8:
         if _TTS is None:
@@ -2036,6 +2049,8 @@ def cmd_mix(ws, c, fh=None):
     st_cache["mix_key"] = mix_key
     _audio_state_save(ws, st_cache)
     print(f"[mix] {os.path.basename(ws)} " + json.dumps(stats))
+    del mix, T, PT, PV, PB, gV, gB, need_v, gV_raw, gB_raw, comp, snr
+    gc.collect()
 
 
 # ---------------------------------------------------------------- master
@@ -2155,6 +2170,8 @@ def cmd_master(ws, c, fh=None):
             mst_arr = sf.read(out, dtype="float32", always_2d=True)[0]
             mq = measure_master_quality(mst_arr, sr=SR)
             i, pk = mq["lufs"], mq["true_peak_dbtp"]
+            del mst_arr
+            gc.collect()
     except BaseException:
         with contextlib.suppress(OSError):
             os.remove(tmp_out)
@@ -2164,6 +2181,7 @@ def cmd_master(ws, c, fh=None):
     st_cache["master_key"] = master_key
     _audio_state_save(ws, st_cache)
     print(f"[master] {out}: {i:.1f} LUFS, true_peak {pk:.1f} dBTP ({time.time() - t0:.1f}s)")
+    gc.collect()
 
 
 # ---------------------------------------------------------------- verify
@@ -2277,6 +2295,8 @@ def _run_audio_checks(ws, c, fh=None, return_meta=False):
         len(aligned_segs) == len(script_segs) and not sync_bad and not slot_overlap_bad,
         f"utterance speech_start vs script_start in [{min_d:+.3f}s, {max_d:+.3f}s] (allowed [-0.10, +0.50]), bad={sync_bad[:5]}, slot_overlaps={slot_overlap_bad[:5]}")
 
+    del acc, voc, dub, mst
+    gc.collect()
     if return_meta:
         return checks, {
             "master_quality": {k: v for k, v in mq.items() if k != "spectral"},
@@ -2309,28 +2329,73 @@ def cmd_verify(ws, c, fh=None):
 
 
 def cmd_batch_all(units, force=False, allow_overflow=False):
-    """Warm multi-unit pipeline: batch-separate -> batch-dub (fail-fast per unit) -> parallel CPU mix/master/verify."""
+    """Stream unit-by-unit under ONE warm VieNeu CUDA session while pipelining CPU mix/master/verify."""
     units = [os.path.abspath(u) for u in units]
+    if not units:
+        return
     batch_separate(units, force=force)
-    dub_res = batch_dub(units, force=force, allow_overflow=allow_overflow, exit_on_overflow=False)
-    ready = [u for u in units if dub_res[u][0]]
-    failed = [os.path.basename(u) for u in units if not dub_res[u][0]]
 
-    def _finish_one(ws):
+    plans = []
+    for ws in units:
         c = cfg(ws)
         if force:
             c["_force"] = True
-        cmd_mix(ws, c)
-        cmd_master(ws, c)
-        cmd_verify(ws, c)
-        return os.path.basename(ws)
+        plans.append(_plan_unit_dub(ws, c))
 
-    if ready:
-        workers = min(4, os.cpu_count() or 2, len(ready))
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            list(ex.map(_finish_one, ready))
+    any_needs_tts = any(
+        not pl["cached"] and any(not os.path.exists(raw_p) for _gi, _g, _t, _v, _k, raw_p in pl["items"])
+        for pl in plans
+    )
+    ref_c = plans[0]["c"] if plans else DEFAULTS
+    tts_bs = ref_c.get("tts_batch_size", 16)
+    finish_workers = max(1, min(int(os.environ.get("AICN_AUDIO_MIX_WORKERS", "2") or "2"), os.cpu_count() or 1, len(units)))
+
+    def _finish_plan(pl):
+        ws = pl["ws"]
+        c = pl["c"]
+        try:
+            ok, _overs = _assemble_unit_dub(pl, allow_overflow=allow_overflow)
+            if not ok:
+                print(f"{UNIT_FAILED_MARKER} {ws}", flush=True)
+                return ws, False
+            cmd_mix(ws, c)
+            cmd_master(ws, c)
+            cmd_verify(ws, c)
+            print(f"{UNIT_READY_MARKER} {ws}", flush=True)
+            return ws, True
+        except SystemExit:
+            print(f"{UNIT_FAILED_MARKER} {ws}", flush=True)
+            return ws, False
+        except Exception as exc:
+            print(f"[aicn-audio] unit {os.path.basename(ws)} failed: {exc}", file=sys.stderr, flush=True)
+            print(f"{UNIT_FAILED_MARKER} {ws}", flush=True)
+            return ws, False
+        finally:
+            gc.collect()
+
+    futures = []
+    with ThreadPoolExecutor(max_workers=finish_workers) as ex:
+        tts_ctx = warm_tts_context(batch_size=tts_bs) if (any_needs_tts and _tts_cuda_available()) else contextlib.nullcontext()
+        with tts_ctx:
+            for pl in plans:
+                if not pl["cached"]:
+                    c = pl["c"]
+                    unit_jobs, seen_unit = [], set()
+                    for _gi, _g, text, voice, _t_key, raw_p in pl["items"]:
+                        if not os.path.exists(raw_p) and raw_p not in seen_unit:
+                            seen_unit.add(raw_p)
+                            unit_jobs.append((text, voice, c["temperature"], c["top_k"], raw_p))
+                    if unit_jobs:
+                        tts_w, tts_th = _resolve_tts_parallelism(c)
+                        presynth(unit_jobs, tts_w, tts_th, batch_size=c.get("tts_batch_size", 16))
+                futures.append(ex.submit(_finish_plan, pl))
+
+        outcomes = [f.result() for f in futures]
+
+    gc.collect()
+    failed = [os.path.basename(ws) for ws, ok in outcomes if not ok]
     if failed:
-        print(f"[aicn-audio] batch-all aborted mix/master for overflowing units {failed}; trim tts_text in Stage 2.", file=sys.stderr)
+        print(f"[aicn-audio] batch-all aborted mix/master for unit(s) {failed}; trim tts_text in Stage 2.", file=sys.stderr, flush=True)
         sys.exit(2)
 
 

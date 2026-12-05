@@ -1,4 +1,4 @@
-# Production Time (`v3.3.0`, Full-Series Release — Full Dubbing + Watermark + Subtitles)
+# Production Time (`v3.4.0`, Full-Series Release — Full Dubbing + Watermark + Subtitles)
 
 > **Release rule:** 1 published video = **1 FULL series** (`deliverables/final_<series>_full_vi.mp4`, e.g. 80–134 episodes ≈ 90–145 min).
 > Working batches (`units/*`, ~10 episodes each) are internal processing slices only.
@@ -16,7 +16,9 @@ Measured bottlenecks on a real 13-unit / 134-episode `1080×1920` production run
 | **Stage 4 Hardware Render** | **154.7s/unit** (`8.75s` on 30s 1080p30 slice due to dual `-framerate 30 -loop 1` CPU `overlay`) | Pre-composited top-band RGBA PNG (`wm_overlay/` cache) + `hwupload_cuda` + `overlay_cuda` (or single static `overlay` fallback), lock-free parallel (`AICN_MAX_RENDER_JOBS=2`) | **`2.87s` / 30s** (`10.5×` RT, **3.05× faster** with `overlay_cuda`); **`3.90s` / 30s** (`7.7×` RT single CPU `overlay` fallback) |
 | **Stage 5 QA Extract** | Sequential under `media.lock` | Hardlink `.staging_render.mp4 → .staging_final.mp4` (`0 B`) + 4-worker parallel extract, lock-free | **~3–4s** per unit |
 
-## 2. Measured `v3.3.0` Stage 1 Hybrid & Contact Sheet Benchmarks (Tập 5 `unit_01`)
+## 2. Measured `v3.3.0` → `v3.4.0` Stage 1 Hybrid, ROI v1.1 & Structured Translation Benchmarks
+
+### A. Stage 1 Hybrid OCR & Contact Sheet Baseline (`v3.3.0`, Tập 5 `unit_01`, `1920×1080`)
 
 Measured on real 16.4-min (`986.71s`) Tập 5 `unit_01_ep001_010` (`1920×1080`) on Windows 11 + NVIDIA RTX 2060 (6 GB VRAM) + 24-thread Xeon:
 
@@ -27,6 +29,15 @@ Measured on real 16.4-min (`986.71s`) Tập 5 `unit_01_ep001_010` (`1920×1080`)
 | **CAM++ Speaker Diarization** | Unclustered (`M1`/`F1` guessed in Stage 2) | **`6.64s`** embedding extraction (`471/471`, `4w×2t`) + **`5.02s`** parallel `speaker_portraits.jpg` (`12` spk / `36` tiles) | Persistent cross-unit `series_speaker_bank.json` (`21` clusters) |
 | **End-to-End Stage 1 (`run_asr_and_scan --mode auto`)** | `~300s+` sequential after Demucs | **`71.24s`** (with pre-warmed OCR run **concurrently** alongside GPU Demucs in `run-series --phase prep`) | Stage 1 prep wall time cut **~4×** |
 | **Visual Audit / QA Reads** | `12` individual `read_file` calls/unit | **`1` `read_file` call** on `3x4` `audit_contact_sheet.jpg` (`1980×992`, `378 KB`) / `qa_contact_sheet.jpg` | **`12×` fewer** agent image reads |
+
+### B. Measured `v3.4.0` Upgrades (*Nhu Nhu* Tập 2 `unit_01_ep081_090`, `1080×1920`, `473.7s`)
+
+| `v3.4.0` Upgrade | `v3.3.0` Baseline | `v3.4.0` Measured | Impact |
+|---|---|---|---|
+| **Hardsub ROI v1.1 (`ocr-1.1`)** | `roi_h=610px` (`crop=960x550`), `ocr_s=91.75s` (leaked static disclaimer `"影视效果 内容虚构 无不良导向"`) | **`roi_h=120px` (`crop=960x106`), `ocr_s=10.09s`** (`43.36s` total wall, `162/162` recall, `0` disclaimer leaks, Units `02..N` hub ROI reuse in **`0.0s`**) | **`9.1×` faster OCR**, `5.2×` smaller crop, `0` disclaimer noise |
+| **Stage 0 Modal `target_fps` Lock** | Only `target_resolution` locked; mixed `24/25fps` needed manual config | Unit 1 locks `target_resolution` + modal `target_fps` in `series_config.json`; Unit 2 auto-normalizes FPS | Eliminates mixed-FPS rebuilds across multi-unit series |
+| **Pipelined Single-Warm-VieNeu `produce`** | Sequential `batch-all` -> then `render` (multiple cold loads or blocked render) | ONE `warm_tts_context()` across all units streaming `[AICN_UNIT_READY]` -> concurrent NVENC render + `gc.collect()` | Zero VieNeu cold-reloads + immediate per-unit render overlap |
+| **3-Tier `aicn_translate.py` + `gemini-4-hydrogen-low`** | Ad-hoc scratch scripts / expensive high-tier editing 3,000-line JSON | `~54s` live end-to-end (`prep` `6.1 KB` context + 3 chunks -> `apply`/`patch` -> **`100.0/100 PASS`**, `161/161` IPA, `0` CJK/budget errors) | Cheap models achieve `100/100` Stage 2 reliably |
 
 ## 3. Measured Hardware Benchmark Reference Points (`v3.0.0–v3.3.0`)
 
